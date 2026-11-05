@@ -4870,6 +4870,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         ggml_barrier(params->threadpool);
 
+        // NUMA mirroring: read the expert weights from this thread's node-local copy. The base
+        // mul_mat_id does the same (ggml-cpu.c), but that path is bypassed whenever a tensor sits
+        // in the repack buffer, so without this the repacked experts stay interleaved and half of
+        // every read crosses the interconnect. Resolved once per op -- not per expert, not per row
+        // -- and returns src0->data unchanged when mirroring is off or the tensor is unregistered,
+        // so there is no fallback path to maintain.
+        const char * const src0_mirror = (const char *) ggml_numa_mirror_local(src0->data);
+
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
@@ -4878,7 +4886,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 continue;
             }
 
-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
+            const auto * src0_cur = src0_mirror + cur_a*nb02;
 
             //const int64_t nr0 = ne01; // src0 rows
             const int64_t nr1 = cne1; // src1 rows

@@ -2086,7 +2086,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         size_t n_mirrored = 0;
         for (auto & [ctx, bufs] : pimpl->ctxs_bufs) {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
-                if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+                if (t->buffer == nullptr) {
+                    continue;
+                }
+                // Mirror host buffers AND the CPU repack buffer. ggml_backend_buffer_is_host()
+                // alone is too strict here: the repack buffer type reports is_host = nullptr
+                // because its LAYOUT is opaque (rows interleaved for the SIMD gemv/gemm kernels),
+                // but the bytes are ordinary host memory and mirroring never interprets them --
+                // it memcpy's the range and hands the matmul a node-local pointer.
+                // Excluding it would make repack and mirroring mutually exclusive, and on a
+                // 2-socket box that leaves every expert read a ~50% chance of crossing the
+                // interconnect: MEASURED as the binding limit on Mistral-Large-4, where 4x the
+                // threads bought only +26% and decode sat at 90 of ~130 GB/s.
+                const char * t_buft_name = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+                const bool   t_is_repack = t_buft_name && strcmp(t_buft_name, "CPU_REPACK") == 0;
+                if (!ggml_backend_buffer_is_host(t->buffer) && !t_is_repack) {
                     continue;
                 }
                 if (strstr(t->name, "ffn_gate_exps") == nullptr &&
