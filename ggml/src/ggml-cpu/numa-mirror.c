@@ -5,6 +5,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <stdint.h>   // uintptr_t, for page-aligning the migration range
+#include <limits.h>   // INT_MIN, the "kernel did not write this status" sentinel
 
 #if defined(__gnu_linux__)
 #include <unistd.h>
@@ -23,11 +25,20 @@
 #ifndef MPOL_MF_MOVE
 #define MPOL_MF_MOVE 2
 #endif
+// move_pages(2) reports a PER-PAGE status array, which mbind(MPOL_MF_MOVE) does not. That is the
+// whole reason the earlier in-place migration attempt failed invisibly: mbind returned 0 while the
+// pages stayed put, and there was no way to see it.
+#ifndef MPOL_MF_MOVE_ALL
+#define MPOL_MF_MOVE_ALL 4
+#endif
 
 struct ggml_numa_mirror_buf {
     void * base;
     size_t size;
     void * copy[GGML_NUMA_MIRROR_MAX_NODES];
+    // 1 = we mmap-ed this copy and must munmap it. 0 = it IS `base`, borrowed from ggml after an
+    // in-place migration, and must NOT be unmapped here.
+    char   owned[GGML_NUMA_MIRROR_MAX_NODES];
 };
 
 static struct {
@@ -121,6 +132,148 @@ static inline int ggml_numa_mirror_this_node(void) {
     return g_mirror.cpu_node[cpu];
 }
 
+// Migrate an ALREADY-POPULATED mapping onto `node`, so it can serve as that node's mirror copy
+// instead of allocating and memcpy-ing a whole extra copy. Saves one full copy of every mirrored
+// tensor: N copies -> N-1. On 2 nodes that is the difference between 3x and 2x the expert bytes,
+// which is what decides whether a ~450 GiB expert set can be mirrored at all.
+//
+// Uses move_pages(2), NOT mbind(MPOL_MF_MOVE). An earlier attempt used mbind and failed silently:
+// it returned success while the split stayed lopsided, and there was no per-page feedback to say
+// why. move_pages fills a status[] array per page, so a refusal is visible and attributable.
+//
+// Returns true only if migration is VERIFIED by re-querying placement afterwards. Any shortfall
+// returns false and the caller falls back to allocating a fresh node-local copy, which is the
+// known-good path. So this is a pure optimisation attempt: it cannot make placement worse.
+static bool ggml_numa_mirror_migrate_to(int node, void * base, size_t size) {
+    if (getenv("GGML_NUMA_MIRROR_NO_MIGRATE")) {
+        return false;   // escape hatch for A/B-ing against the old N-copy behaviour
+    }
+    const long psz = sysconf(_SC_PAGESIZE);
+    if (psz <= 0) { return false; }
+    const size_t page_size = (size_t) psz;
+    // Only whole pages can move. The caller registers per-tensor sub-ranges of one larger backend
+    // buffer (llama-model.cpp passes t->data/ggml_nbytes(t)), so a single page can hold the tail of
+    // one tensor and the head of the next. Migrating only the aligned interior is therefore the
+    // point, not a shortcut: it keeps two adjacent tensors from dragging a shared page back and
+    // forth between nodes. The skipped edges are at most two pages per tensor.
+    uintptr_t lo = ((uintptr_t) base + page_size - 1) & ~(uintptr_t)(page_size - 1);
+    uintptr_t hi = ((uintptr_t) base + size) & ~(uintptr_t)(page_size - 1);
+    if (hi <= lo) { return false; }
+    const size_t n_pages = (size_t)(hi - lo) / page_size;
+
+    // Set the VMA policy first so any page that is not yet populated faults in on the right node.
+    unsigned long nodemask[GGML_NUMA_MIRROR_MAX_NODES / (8 * sizeof(unsigned long)) + 1] = {0};
+    nodemask[node / (8 * sizeof(unsigned long))] |= 1UL << (node % (8 * sizeof(unsigned long)));
+    (void) syscall(SYS_mbind, (void *) lo, (size_t)(hi - lo), MPOL_BIND, nodemask,
+                   (unsigned long) GGML_NUMA_MIRROR_MAX_NODES + 1, 0);
+
+    // Batch so the page/status arrays stay small regardless of tensor size.
+    enum { BATCH = 1u << 15 };   // 32Ki pages = 128 MiB per call at 4 KiB pages
+    void ** pages  = (void **) malloc(BATCH * sizeof(void *));
+    int *    nodes = (int *)   malloc(BATCH * sizeof(int));
+    int *    status= (int *)   malloc(BATCH * sizeof(int));
+    if (!pages || !nodes || !status) { free(pages); free(nodes); free(status); return false; }
+
+    size_t moved = 0, failed = 0, n_unmoved_reported = 0, n_unwritten = 0;
+    int    first_errno = 0;
+    int    status_kind[8]  = {0};
+    int    status_count[8] = {0};
+    int    n_status_kinds  = 0;
+    for (size_t off = 0; off < n_pages; off += BATCH) {
+        const size_t n = (n_pages - off < BATCH) ? (n_pages - off) : BATCH;
+        for (size_t i = 0; i < n; i++) {
+            pages[i]  = (void *) (lo + (off + i) * page_size);
+            nodes[i]  = node;
+            // Sentinel must collide with NEITHER a valid node id NOR a negative errno:
+            // 0 would read as "landed on node 0" (false success) and -1 would read as -EPERM
+            // (false reason). INT_MIN can only mean "the kernel never wrote this entry".
+            status[i] = INT_MIN;
+        }
+        // MPOL_MF_MOVE only migrates pages this process maps exclusively, which is what an
+        // anonymous --load-mode none buffer is. MOVE_ALL would also take shared pages but needs
+        // CAP_SYS_NICE, so do not ask for privilege we may not have.
+        // move_pages returns 0 on success, -1 on error, but MAY also return a positive count of
+        // pages it could not move. Treat anything non-zero as worth recording.
+        const long mp = syscall(SYS_move_pages, 0, (unsigned long) n, pages, nodes, status, MPOL_MF_MOVE);
+        if (mp < 0) {
+            if (!first_errno) { first_errno = errno; }
+        } else if (mp > 0) {
+            n_unmoved_reported += (size_t) mp;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (status[i] == node) {
+                moved++;
+            } else {
+                failed++;
+                // Record the distinct reasons so the log says WHY, not just how many. status is
+                // a negative errno per page; ENOMEM here means the target node is full, which is
+                // a very different problem from EBUSY or EINVAL.
+                const int st = status[i];
+                if (st == INT_MIN) { n_unwritten++; }
+                bool seen = false;
+                for (int k = 0; k < n_status_kinds; k++) {
+                    if (status_kind[k] == st) { status_count[k]++; seen = true; break; }
+                }
+                if (!seen && n_status_kinds < (int) (sizeof(status_kind)/sizeof(status_kind[0]))) {
+                    status_kind[n_status_kinds] = st;
+                    status_count[n_status_kinds] = 1;
+                    n_status_kinds++;
+                }
+                if (!first_errno && st < 0 && st != INT_MIN) { first_errno = -st; }
+            }
+        }
+    }
+
+    // VERIFY by querying actual placement (nodes = NULL means "report, do not move"). This is the
+    // step the mbind attempt lacked, and the reason its failure went unnoticed.
+    size_t on_target = 0;
+    for (size_t off = 0; off < n_pages; off += BATCH) {
+        const size_t n = (n_pages - off < BATCH) ? (n_pages - off) : BATCH;
+        for (size_t i = 0; i < n; i++) {
+            pages[i]  = (void *) (lo + (off + i) * page_size);
+            status[i] = -1;
+        }
+        if (syscall(SYS_move_pages, 0, (unsigned long) n, pages, NULL, status, 0) == 0) {
+            for (size_t i = 0; i < n; i++) { if (status[i] == node) { on_target++; } }
+        }
+    }
+    free(pages); free(nodes); free(status);
+
+    // Require near-total success: a partially-migrated copy means half this node's reads still
+    // cross the interconnect, which is the very thing mirroring exists to avoid.
+    const double frac = n_pages ? (double) on_target / (double) n_pages : 0.0;
+    if (frac < 0.98) {
+        char reasons[192] = {0};
+        size_t rl = 0;
+        for (int k = 0; k < n_status_kinds && rl + 24 < sizeof(reasons); k++) {
+            rl += (size_t) snprintf(reasons + rl, sizeof(reasons) - rl, "%s%d x status=%d",
+                                    k ? ", " : "", status_count[k],
+                                    status_kind[k] == INT_MIN ? 0 : status_kind[k]);
+        }
+        GGML_LOG_WARN("%s: in-place migration to node %d placed only %.1f%% of %zu pages "
+                      "(moved=%zu failed=%zu unmoved_reported=%zu no_status=%zu errno=%d; %s); "
+                      "falling back to a fresh copy\n",
+                      __func__, node, 100.0 * frac, n_pages, moved, failed,
+                      n_unmoved_reported, n_unwritten, first_errno,
+                      reasons[0] ? reasons : "no per-page status");
+        // The overwhelmingly common cause, and it is silent otherwise: llama.cpp puts weights in
+        // the CUDA host buffer type (cudaMallocHost, page-locked) whenever a CUDA device exists,
+        // and page-locked memory cannot be migrated. The tell is placement stuck at exactly
+        // 50.0% under `numactl --interleave=all` with ~nothing moved. Say so once, with the fix.
+        static bool hinted = false;
+        if (!hinted && moved * 20 < n_pages) {
+            hinted = true;
+            GGML_LOG_WARN("%s: nearly every page was unmovable, which is what page-locked "
+                          "(cudaMallocHost) weights look like. Mirroring will cost %d copies "
+                          "instead of %d. Run with GGML_CUDA_NO_PINNED=1 to keep weights out of "
+                          "the pinned host buffer and enable in-place migration.\n",
+                          __func__, g_mirror.n_nodes + 1, g_mirror.n_nodes);
+        }
+        return false;
+    }
+    return true;
+}
+
 // allocate `size` bytes bound to `node`, and copy `src` into it
 static void * ggml_numa_mirror_alloc_on(int node, const void * src, size_t size) {
     void * p = mmap(NULL, size, PROT_READ | PROT_WRITE,
@@ -167,24 +320,34 @@ bool ggml_numa_mirror_register(void * base, size_t size) {
     b->base = base;
     b->size = size;
 
-    // Every node gets its own freshly-allocated, mbind-ed copy — including node 0.
+    // Node `reuse_node` does not get a fresh copy: the ORIGINAL allocation is migrated onto it and
+    // used directly. So we allocate n_nodes-1 copies instead of n_nodes, i.e. on 2 nodes the
+    // resident cost is 2x the mirrored bytes instead of 3x, with one less full memcpy per tensor.
+    // For a ~450 GiB expert set that is the difference between mirroring being possible and not.
     //
-    // The tempting alternative is to migrate the ORIGINAL allocation onto node 0 with
-    // mbind(MPOL_MF_MOVE) and use it as node 0's copy, saving one copy. That is implemented and
-    // works in isolation (verified standalone, both for a whole allocation and for many
-    // sub-ranges of one), but in the real load path it silently did not migrate: the split stayed
-    // at N0=37/N1=83 instead of the balanced ~60/60 it should produce. The cause is still unknown,
-    // and ggml's log output is swallowed by llama.cpp's log callback so the errno was never
-    // visible. Correctness first: allocate per node, which is measured and verified balanced.
-    // TODO: revisit the in-place migration — it would cut resident memory by one full copy.
+    // History, because this bit has bitten us once: the first attempt migrated with
+    // mbind(MPOL_MF_MOVE), which returned success while the pages stayed put — the split came out
+    // N0=37/N1=83 instead of a balanced ~60/60 — and ggml's log output is swallowed by llama.cpp's
+    // log callback, so the errno was never visible. ggml_numa_mirror_migrate_to() therefore uses
+    // move_pages(2), which reports per-page status, and re-queries placement afterwards rather
+    // than trusting a return code. Any shortfall returns false and we fall through to allocating a
+    // fresh node-local copy, which is the measured-balanced path we had before. Worst case this
+    // costs the migration attempt and behaves exactly as the old code did.
+    const int reuse_node = 0;
     for (int n = 0; n < g_mirror.n_nodes; n++) {
-        b->copy[n] = ggml_numa_mirror_alloc_on(n, base, size);
+        if (n == reuse_node && ggml_numa_mirror_migrate_to(n, base, size)) {
+            b->copy[n]  = base;
+            b->owned[n] = 0;
+            continue;
+        }
+        b->copy[n]  = ggml_numa_mirror_alloc_on(n, base, size);
+        b->owned[n] = 1;
         if (!b->copy[n]) {
             GGML_LOG_WARN("%s: failed to allocate %.1f GiB mirror on node %d; "
                           "falling back to the shared copy\n",
                           __func__, size / (double) (1u << 30), n);
             for (int k = 0; k < n; k++) {
-                munmap(b->copy[k], size);
+                if (b->owned[k]) { munmap(b->copy[k], size); }
             }
             return false;
         }
@@ -216,7 +379,7 @@ const void * ggml_numa_mirror_local(const void * p) {
 void ggml_numa_mirror_free_all(void) {
     for (int i = 0; i < g_mirror.n_bufs; i++) {
         for (int n = 0; n < g_mirror.n_nodes; n++) {
-            if (g_mirror.bufs[i].copy[n]) {
+            if (g_mirror.bufs[i].copy[n] && g_mirror.bufs[i].owned[n]) {
                 munmap(g_mirror.bufs[i].copy[n], g_mirror.bufs[i].size);
             }
         }
