@@ -1649,13 +1649,30 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * w_s,
-          ggml_tensor * slots) const {
+          ggml_tensor * slots,
+          ggml_tensor * miss_ids) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
         ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+
+    // CPU-miss mode: `slots` points every non-resident expert at the zero-filled null slot, so the
+    // line above contributes exactly 0 for a miss. Add a second mul_mat_id over the ORIGINAL host
+    // weight, driven by the miss map, which holds the true expert id for a miss and -1 everywhere
+    // else -- and ggml's CPU mul_mat_id already zeroes the row of a -1 id (ggml-cpu.c, i02 == -1).
+    // So for every (token, slot) exactly one of the two terms is non-zero and the sum is EXACT,
+    // not an approximation. Summing here rather than once at the end of the expert FFN is
+    // algebraically identical and avoids duplicating the swiglu/clamp/norm/amax chain, because the
+    // activation of a row only ever depends on that row.
+    if (miss_ids != nullptr) {
+        ggml_tensor * res_cpu = ggml_mul_mat_id(ctx0, w, cur_mm, miss_ids);
+        // pin it: the host weight cannot be read by the GPU, and the whole point is to spend the
+        // CPU's DRAM bandwidth instead of the PCIe link
+        ggml_backend_sched_set_tensor_backend(sched, res_cpu, backend_cpu);
+        res = ggml_add(ctx0, res, res_cpu);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -2352,7 +2369,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, weights);
 
     // the experts of host-resident layers may be read from the MoE cache
-    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+    ggml_tensor * miss_ids = nullptr;
+    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il, &miss_ids);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2369,7 +2387,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, sel_mm, up_exps_s, slots); // [n_ff*2, n_expert_used, n_tokens]
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, sel_mm, up_exps_s, slots, miss_ids); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
 
         if (up_exps_s) {
@@ -2388,7 +2406,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, sel_mm, up_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, cur, sel_mm, up_exps_s, slots, miss_ids); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2401,7 +2419,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, sel_mm, gate_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, sel_mm, gate_exps_s, slots, miss_ids); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2514,7 +2532,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        experts = build_lora_mm_id(down_exps, cur, sel_mm, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
+        experts = build_lora_mm_id(down_exps, cur, sel_mm, down_exps_s, slots, miss_ids); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
 
@@ -2590,7 +2608,9 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
          ggml_tensor * gate_exps,
          ggml_tensor * down_exps,
          ggml_tensor * gate_up_exps,
-                 int   il) const {
+                 int   il,
+                 ggml_tensor ** miss_ids_out) const {
+    *miss_ids_out = nullptr;
     if (moe_cache == nullptr) {
         return nullptr;
     }
@@ -2616,6 +2636,16 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
         return nullptr;
+    }
+
+    // CPU-miss mode: the companion lookup, same ids, so the CPU pass knows which rows are its own.
+    // The miss map is a device tensor, written by the slot map's copy callback.
+    if (ggml_tensor * miss_map = moe_cache->get_miss_map(il, selected_experts->ne[1], selected_experts->ne[0])) {
+        ggml_tensor * miss_ids = ggml_get_rows(ctx0, miss_map, ids);
+        ggml_backend_sched_set_tensor_backend(sched, miss_ids, moe_cache->backend(il));
+        cb(miss_ids, "ffn_moe_miss_ids", il);
+        ggml_build_forward_expand(gf, miss_ids);
+        *miss_ids_out = ggml_reshape_2d(ctx0, miss_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
     ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
     cb(slots, "ffn_moe_slots", il);

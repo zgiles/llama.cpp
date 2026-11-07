@@ -22,6 +22,17 @@ public:
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
 
+    // CPU-miss mode: the miss map of layer il. It holds the true expert id of every expert that is
+    // NOT resident this step and -1 everywhere else, so one CPU mul_mat_id over the host weights
+    // computes exactly the misses and zeroes every other row (see ggml-cpu.c, i02 == -1). Paired
+    // with the slot map, which points every miss at a zero-filled null slot so the device pass
+    // contributes 0 there: summing the two is then exact, not an approximation.
+    // nullptr when CPU-miss mode is off, or the layer is not cached.
+    ggml_tensor * get_miss_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
+
+    // true when a cache miss is computed on the CPU from host memory instead of uploaded over PCIe
+    bool cpu_miss() const;
+
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 

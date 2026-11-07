@@ -1118,8 +1118,11 @@ struct llm_graph_context {
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * w_s   = nullptr,
-              ggml_tensor * slots = nullptr) const;
+              ggml_tensor * w_s      = nullptr,
+              ggml_tensor * slots    = nullptr,
+              // CPU-miss mode: true expert id per miss, -1 elsewhere. Adds a CPU-side mul_mat_id
+              // over the host weight whose result is summed with the device pass. See the .cpp.
+              ggml_tensor * miss_ids = nullptr) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1232,7 +1235,8 @@ struct llm_graph_context {
              ggml_tensor * gate_exps,
              ggml_tensor * down_exps,
              ggml_tensor * gate_up_exps,
-                     int   il) const;
+                     int   il,
+                 ggml_tensor ** miss_ids_out) const;
 
     //
     // inputs

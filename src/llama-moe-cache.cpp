@@ -19,7 +19,23 @@ struct moe_cache_slru {
     int32_t n_slots  = 0;
 
     std::vector<int32_t *> slot_map; // [n_layer] data of the slot maps, -1 if the expert is not cached
+    std::vector<int32_t *> miss_map; // [n_layer] data of the miss maps, CPU-miss mode only (see the header)
     std::vector<int32_t>   key_of;   // [n_slots] il*n_expert + expert, -1 if empty
+
+    // CPU-miss mode. A miss is computed on the CPU from host memory (~130-180 GB/s, x2 with NUMA
+    // mirroring) instead of uploaded over PCIe. MEASURED 2026-11-07 on qwen3.8-flash-next: the
+    // upload path moves 132 MiB/token at an 89.6% hit rate, which over PCIe 3.0 x16 (~12 GB/s) is
+    // ~11.5 ms of a 19.72 ms decode step -- 58% of decode spent on the slowest link in the box
+    // while 96 cores sit idle. With misses computed instead of fetched, admission stops being
+    // mandatory and becomes an investment, so it is also capped: see fill_budget.
+    bool    cpu_miss    = false;
+    int32_t fill_budget = 2;  // max experts admitted per layer per step in CPU-miss mode
+
+    // the slot every non-resident expert points at in CPU-miss mode. The bank is zero-filled
+    // (ggml_backend_buffer_clear(.., 0)) and every quant type we serve dequantizes an all-zero
+    // block to 0.0, so the device pass yields up = gate = 0 -> silu(0)*0 = 0 -> down(0) = 0 for a
+    // miss. That is why no CUDA kernel has to learn about negative ids.
+    int32_t null_slot = -1;
 
     // probation and protected LRU lists; hits promote slots to the protected half
     std::vector<int32_t> prev;
@@ -37,6 +53,8 @@ struct moe_cache_slru {
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
         slot_map.assign(n_layer, nullptr);
+        miss_map.assign(n_layer, nullptr);
+        null_slot = n_slots; // one past the last real slot; the bank allocates n_slots + 2
         key_of.assign(n_slots, -1);
         prev.resize(n_slots);
         next.resize(n_slots);
@@ -86,7 +104,9 @@ struct moe_cache_slru {
         }
     }
 
-    int32_t victim(int32_t il) const {
+    // may_fail: in CPU-miss mode an unavailable victim just means "do not admit this expert", the
+    // CPU computes it. Without it, declining is not an option and no victim is a hard logic error.
+    int32_t victim(int32_t il, bool may_fail = false) const {
         for (int segment = 0; segment < 2; ++segment) {
             for (int32_t s = head[segment]; s >= 0; s = next[s]) {
                 const int32_t key = key_of[s];
@@ -95,6 +115,9 @@ struct moe_cache_slru {
                     return s;
                 }
             }
+        }
+        if (may_fail) {
+            return -1;
         }
         GGML_ABORT("no SLRU victim");
     }
@@ -128,12 +151,67 @@ struct moe_cache_slru {
 
         int32_t * slots = slot_map[il];
 
+        // A null-slotted expert is NOT resident, but null_slot is >= 0 and would therefore pass the
+        // `slots[e] >= 0` residency test below. Clear it here, for the experts selected this step,
+        // so residency stays a single comparison everywhere else. Entries left stale from earlier
+        // steps are never read: the device only gathers the rows named by this step's ids.
+        if (cpu_miss) {
+            for (int32_t e : uniq) {
+                if (slots[e] == null_slot) {
+                    slots[e] = -1;
+                }
+            }
+        }
+
         // promote hits before choosing victims for misses
         for (int32_t e : uniq) {
             if (slots[e] >= 0) {
                 touch(slots[e]);
                 n_hit++;
             }
+        }
+
+        // CPU-miss mode: the misses are computed on the CPU, so they must NOT be uploaded and must
+        // NOT evict the hot set -- that eviction-on-every-miss is what makes the cache and
+        // speculative decoding destroy each other today (a K-token draft force-admits the whole
+        // per-layer expert union, and victim() refuses to evict the current request, so it evicts
+        // the protected half instead). Here a miss is pointed at the null slot, recorded in the
+        // miss map for the CPU pass, and only a bounded number are admitted as an investment.
+        if (cpu_miss) {
+            int32_t * misses = miss_map[il];
+            int32_t   budget = fill_budget;
+
+            // every expert not selected this step reads -1 from the miss map, so a stale entry
+            // from an earlier step can never feed a row to the CPU pass
+            for (int32_t e : uniq) {
+                misses[e] = -1;
+            }
+
+            std::sort(uniq.begin(), uniq.end());
+            for (int32_t e : uniq) {
+                if (slots[e] >= 0) {
+                    continue; // resident: the device pass computes it, the CPU pass skips it
+                }
+                // admit a few, so a cold cache still converges on the hot set
+                if (budget > 0) {
+                    const int32_t s = victim(il, /* may_fail */ true);
+                    if (s >= 0) {
+                        if (key_of[s] >= 0) {
+                            slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
+                        }
+                        key_of[s] = il*n_expert + e;
+                        slots[e]  = s;
+                        move(s, false);
+                        fills.push_back({ e, s });
+                        budget--;
+                        continue;
+                    }
+                }
+                // not admitted: the device reads zeros from the null slot, the CPU computes the row
+                slots[e]  = null_slot;
+                misses[e] = e;
+            }
+            return true;
         }
         // sorted misses usually get consecutive slots, so the uploads can be merged
         std::sort(uniq.begin(), uniq.end());
@@ -213,8 +291,15 @@ struct llama_moe_cache::impl {
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+        ggml_tensor * miss_map = nullptr;   // I32 [1, n_expert] on the DEVICE, CPU-miss mode only
+        std::vector<int32_t> miss_stage;    // host staging for miss_map, written by the slru
+        uint64_t      planned  = 0;         // graph stamp of the last plan, so two host maps plan once
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
     };
+
+    // CPU-miss mode is opt-in while it is being measured: GGML_MOE_CACHE_CPU_MISS=1, with an
+    // optional admission budget in GGML_MOE_CACHE_FILL_BUDGET (experts admitted per layer per step).
+    bool cpu_miss = false;
 
     struct binding {
         int32_t il;
@@ -255,6 +340,21 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
+        if (const char * env = getenv("GGML_MOE_CACHE_CPU_MISS")) {
+            cpu_miss = atoi(env) != 0;
+        }
+        if (cpu_miss) {
+            // ggml_add_id indexes an expert bias by the TRUE expert id, not by the slot, so a
+            // null-slotted expert would still have its bias added and contribute a non-zero row.
+            // Summing the device and CPU passes would then double-count it. Refuse instead.
+            for (const auto & l : model.layers) {
+                if (l.ffn_gate_up_exps_b || l.ffn_up_exps_b || l.ffn_gate_exps_b || l.ffn_down_exps_b) {
+                    LLAMA_LOG_WARN("%s: this model has expert bias, CPU-miss mode is not supported, disabling it\n", __func__);
+                    cpu_miss = false;
+                    break;
+                }
+            }
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -302,12 +402,14 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        // one extra slot at the end, CUDA MMQ can read past the last expert
+        // Two extra slots at the end: slot n_slots is the zero-filled null slot that every
+        // non-resident expert points at in CPU-miss mode, and slot n_slots + 1 keeps the original
+        // over-read pad valid, because CUDA MMQ can read past the last expert it is given.
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (const ggml_tensor * t : g.ref) {
-                res += GGML_PAD(t->nb[2]*(n_slots + 1), alignment);
+                res += GGML_PAD(t->nb[2]*(n_slots + 2), alignment);
             }
             return res;
         };
@@ -348,7 +450,13 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            size_t        budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            // the miss maps live in the same device buffer but are not covered by alloc_size, so
+            // take them off the budget rather than overshooting the VRAM we were given
+            if (cpu_miss) {
+                const size_t miss_bytes = g.layers.size()*n_expert*sizeof(int32_t);
+                budget = budget > miss_bytes ? budget - miss_bytes : 0;
+            }
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
@@ -359,7 +467,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.slru.init(model.layers.size(), n_expert, g.n_slots);
-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+            g.slru.cpu_miss = cpu_miss;
+            if (const char * env = getenv("GGML_MOE_CACHE_FILL_BUDGET")) { g.slru.fill_budget = atoi(env); }
+            // + one miss map per layer in CPU-miss mode; without this the device context runs out
+            // of tensor metadata slots and ggml_new_tensor_2d returns null
+            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (cpu_miss ? g.layers.size() : 0);
             n_tensors_host  += g.layers.size();
         }
         if (n_tensors_host == 0) {
@@ -396,7 +508,7 @@ struct llama_moe_cache::impl {
             }
             ggml_context * ctx = devices[g.id].ctx.get();
             for (const ggml_tensor * t : g.ref) {
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 2);
                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
@@ -407,13 +519,24 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots, bank->nb[1], bank->nb[2], 0);
+                    // n_slots + 1: the extra expert is the zero-filled null slot, which the device pass must be
+                    // able to index in CPU-miss mode. The bank keeps one more beyond it as the MMQ pad.
+                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + 1, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = il;
+                if (cpu_miss) {
+                    // DEVICE side, deliberately: a second HOST map would be a second scheduler
+                    // input and would therefore fire the copy callback a second time, in an order
+                    // the scheduler does not guarantee. Keeping one host weight keeps one callback,
+                    // which uploads this tensor from the staging vector after it has planned.
+                    l.miss_map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.miss_map, "moe_cache.miss_map-%d", il);
+                    l.miss_stage.assign(g.ref[0]->ne[2], -1);
+                }
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
             }
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
@@ -439,6 +562,9 @@ struct llama_moe_cache::impl {
                 for (int32_t il : g.layers) {
                     if (layers[il].slot_map != nullptr) {
                         g.slru.slot_map[il] = (int32_t *) layers[il].slot_map->data;
+                    }
+                    if (layers[il].miss_map != nullptr) {
+                        g.slru.miss_map[il] = layers[il].miss_stage.data();
                     }
                 }
             }
@@ -487,6 +613,13 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         return l.slot_map;
+    }
+
+    ggml_tensor * get_miss_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+        if (!cpu_miss || get_slot_map(il, n_tokens, n_expert_used) == nullptr) {
+            return nullptr;
+        }
+        return layers[il].miss_map;
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w) const {
@@ -593,6 +726,13 @@ struct llama_moe_cache::impl {
         st.misses += fills.size();
         st.bytes  += bytes;
 
+        // CPU-miss mode: the same callback uploads the miss map, so planning and both maps stay in
+        // one place and in one order. plan() has just filled the staging vector.
+        if (cpu_miss && l.miss_map != nullptr) {
+            ggml_backend_tensor_set_async(backend, l.miss_map, l.miss_stage.data(),
+                                          0, ggml_nbytes(l.miss_map));
+        }
+
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
 
@@ -628,6 +768,14 @@ ggml_backend_t llama_moe_cache::backend(int32_t il) const {
 
 ggml_tensor * llama_moe_cache::get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
     return pimpl->get_slot_map(il, n_tokens, n_expert_used);
+}
+
+ggml_tensor * llama_moe_cache::get_miss_map(int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    return pimpl->get_miss_map(il, n_tokens, n_expert_used);
+}
+
+bool llama_moe_cache::cpu_miss() const {
+    return pimpl->cpu_miss;
 }
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
