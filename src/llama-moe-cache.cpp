@@ -36,6 +36,7 @@ struct moe_cache_slru {
     // block to 0.0, so the device pass yields up = gate = 0 -> silu(0)*0 = 0 -> down(0) = 0 for a
     // miss. That is why no CUDA kernel has to learn about negative ids.
     int32_t null_slot = -1;
+    int32_t n_real    = 0;  // slots the LRU may allocate; n_slots - 1 in CPU-miss mode
 
     // probation and protected LRU lists; hits promote slots to the protected half
     std::vector<int32_t> prev;
@@ -64,18 +65,24 @@ struct moe_cache_slru {
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
+        // Reserve a real slot rather than appending one. Appending changed the expert view from
+        // n_slots to n_slots+1, which moves ne02 and makes the null slot the LAST expert, consuming
+        // the over-read pad that CUDA MMQ relies on -- MEASURED to fault with an illegal memory
+        // access even with the CPU pass disabled entirely. Reserving keeps every CUDA-visible shape
+        // byte-identical to upstream at the cost of one cached expert out of ~7580.
+        n_real = cpu_miss ? n_slots - 1 : n_slots;
         slot_map.assign(n_layer, nullptr);
         miss_map.assign(n_layer, nullptr);
-        null_slot = n_slots; // one past the last real slot; the bank allocates n_slots + 2
+        null_slot = cpu_miss ? n_slots - 1 : -1;
         key_of.assign(n_slots, -1);
         prev.resize(n_slots);
         next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
+        for (int32_t s = 0; s < n_real; ++s) {
             prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
+            next[s] = s + 1 < n_real ? s + 1 : -1;
         }
         head[0] = 0;
-        tail[0] = n_slots - 1;
+        tail[0] = n_real - 1;
         is_protected.assign(n_slots, false);
         missed_at.assign((size_t) n_layer*n_expert, 0);
         seen.assign(n_expert, 0);
@@ -159,7 +166,7 @@ struct moe_cache_slru {
                 uniq.push_back(ids[i]);
             }
         }
-        if (uniq.size() > (size_t) n_slots) {
+        if (uniq.size() > (size_t) n_real) {
             return false;
         }
 
@@ -426,14 +433,12 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        // Two extra slots at the end: slot n_slots is the zero-filled null slot that every
-        // non-resident expert points at in CPU-miss mode, and slot n_slots + 1 keeps the original
-        // over-read pad valid, because CUDA MMQ can read past the last expert it is given.
+        // one extra slot at the end, CUDA MMQ can read past the last expert
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
             for (const ggml_tensor * t : g.ref) {
-                res += GGML_PAD(t->nb[2]*(n_slots + 2), alignment);
+                res += GGML_PAD(t->nb[2]*(n_slots + 1), alignment);
             }
             return res;
         };
@@ -475,8 +480,7 @@ struct llama_moe_cache::impl {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
             size_t        budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
-            // the miss maps live in the same device buffer but are not covered by alloc_size, so
-            // take them off the budget rather than overshooting the VRAM we were given
+            // the miss maps live in the same device buffer but are not covered by alloc_size
             if (cpu_miss) {
                 const size_t miss_bytes = g.layers.size()*n_expert*sizeof(int32_t);
                 budget = budget > miss_bytes ? budget - miss_bytes : 0;
@@ -532,7 +536,7 @@ struct llama_moe_cache::impl {
             }
             ggml_context * ctx = devices[g.id].ctx.get();
             for (const ggml_tensor * t : g.ref) {
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 2);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + 1);
                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
@@ -543,9 +547,7 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il]);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    // n_slots + 1: the extra expert is the zero-filled null slot, which the device pass must be
-                    // able to index in CPU-miss mode. The bank keeps one more beyond it as the MMQ pad.
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + 1, bank->nb[1], bank->nb[2], 0);
+                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }

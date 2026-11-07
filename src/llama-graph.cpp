@@ -1666,7 +1666,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // not an approximation. Summing here rather than once at the end of the expert FFN is
     // algebraically identical and avoids duplicating the swiglu/clamp/norm/amax chain, because the
     // activation of a row only ever depends on that row.
-    if (miss_ids != nullptr) {
+    // GGML_MOE_CACHE_NO_CPU_PASS=1 keeps the null-slot device pass but drops the CPU term. Output is
+    // then WRONG by construction (the missed experts contribute nothing), so this is a bisect switch
+    // only: it separates "the device reads the null slot safely" from "the CPU pass is well formed".
+    static const bool no_cpu_pass = getenv("GGML_MOE_CACHE_NO_CPU_PASS") != nullptr;
+    if (miss_ids != nullptr && !no_cpu_pass) {
         ggml_tensor * res_cpu = ggml_mul_mat_id(ctx0, w, cur_mm, miss_ids);
         // pin it: the host weight cannot be read by the GPU, and the whole point is to spend the
         // CPU's DRAM bandwidth instead of the PCIe link
@@ -2640,7 +2644,11 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
 
     // CPU-miss mode: the companion lookup, same ids, so the CPU pass knows which rows are its own.
     // The miss map is a device tensor, written by the slot map's copy callback.
-    if (ggml_tensor * miss_map = moe_cache->get_miss_map(il, selected_experts->ne[1], selected_experts->ne[0])) {
+    // NO_CPU_PASS must also skip BUILDING the lookup, not just its consumer: a get_rows expanded
+    // into the graph with nothing reading it is a dangling node whose output galloc need not keep
+    // alive, which is its own source of an illegal access and would confound the bisect.
+    static const bool no_cpu_pass = getenv("GGML_MOE_CACHE_NO_CPU_PASS") != nullptr;
+    if (ggml_tensor * miss_map = no_cpu_pass ? nullptr : moe_cache->get_miss_map(il, selected_experts->ne[1], selected_experts->ne[0])) {
         ggml_tensor * miss_ids = ggml_get_rows(ctx0, miss_map, ids);
         ggml_backend_sched_set_tensor_backend(sched, miss_ids, moe_cache->backend(il));
         cb(miss_ids, "ffn_moe_miss_ids", il);
