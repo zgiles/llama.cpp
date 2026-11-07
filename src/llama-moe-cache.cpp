@@ -45,6 +45,18 @@ struct moe_cache_slru {
     std::vector<bool> is_protected;
     int32_t n_protected = 0;
 
+    // When each (layer, expert) last missed, as a plan-call counter, plus the counter itself.
+    // Pure instrumentation for now: it answers the question that decides whether an admission
+    // doorkeeper is worth building -- are misses mostly one-shot experts we should never cache,
+    // or recurring ones the cache simply has not retained? A doorkeeper only pays in the first
+    // case, and nothing in the literature predicts the split for a 512-expert model.
+    std::vector<uint32_t> missed_at;    // [n_layer*n_expert], 0 = never missed
+    uint32_t              n_plan = 0;
+    size_t                n_miss_first  = 0;  // this expert had not missed before
+    size_t                n_miss_window = 0;  // missed again within miss_window plan calls
+    size_t                n_miss_far    = 0;  // missed before, but longer ago than that
+    uint32_t              miss_window   = 16;
+
     std::vector<uint32_t> seen; // [n_expert]
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;
@@ -65,6 +77,7 @@ struct moe_cache_slru {
         head[0] = 0;
         tail[0] = n_slots - 1;
         is_protected.assign(n_slots, false);
+        missed_at.assign((size_t) n_layer*n_expert, 0);
         seen.assign(n_expert, 0);
     }
 
@@ -133,6 +146,7 @@ struct moe_cache_slru {
         fills.clear();
         n_hit = 0;
 
+        n_plan++;
         if (++seen_gen == 0) {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
@@ -210,6 +224,16 @@ struct moe_cache_slru {
                 // not admitted: the device reads zeros from the null slot, the CPU computes the row
                 slots[e]  = null_slot;
                 misses[e] = e;
+
+                uint32_t & last = missed_at[(size_t) il*n_expert + e];
+                if (last == 0) {
+                    n_miss_first++;
+                } else if (n_plan - last <= miss_window) {
+                    n_miss_window++;
+                } else {
+                    n_miss_far++;
+                }
+                last = n_plan;
             }
             return true;
         }
@@ -750,6 +774,20 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+
+        // CPU-miss mode: how much of the miss stream is worth caching at all. A large "first"
+        // share means most misses are one-shot experts an admission doorkeeper should simply
+        // refuse; a large "window" share means the cache is evicting experts it will need again,
+        // which is a sizing or eviction problem instead.
+        for (const group & g : groups) {
+            const auto & q = g.slru;
+            const size_t n = q.n_miss_first + q.n_miss_window + q.n_miss_far;
+            if (n == 0) {
+                continue;
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: miss profile: first-ever = %.1f%%, repeat within %u plans = %.1f%%, older = %.1f%% (of %zu uncached misses)\n",
+                100.0*q.n_miss_first/n, q.miss_window, 100.0*q.n_miss_window/n, 100.0*q.n_miss_far/n, n);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
