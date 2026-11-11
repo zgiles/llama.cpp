@@ -69,7 +69,14 @@ struct moe_cache_slru {
     size_t                n_miss_first  = 0;  // this expert had not missed before
     size_t                n_miss_window = 0;  // missed again within miss_window plan calls
     size_t                n_miss_far    = 0;  // missed before, but longer ago than that
+    // The recurrence window, in plan() CALLS. plan() runs once per layer per token, so a window
+    // expressed in calls must be scaled by the layer count to mean anything in tokens: an expert
+    // in layer L can only recur at the NEXT token's layer L, which is n_layer calls later.
+    // MEASURED 2026-11-11 with this at a flat 16: "repeat within 16 plans" came back 0.0% and
+    // "older" 91.5%, which says nothing except that 16 calls is under a third of one token.
+    // Set from n_layer in init(); GGML_MOE_CACHE_MISS_WINDOW overrides it in TOKENS.
     uint32_t              miss_window   = 16;
+    uint32_t              win_tokens_report = 16;  // what to print, in tokens
     bool                  lru_insert    = false;  // GGML_MOE_CACHE_LRU_INSERT
     bool                  do_validate   = false;  // GGML_MOE_CACHE_VALIDATE
 
@@ -104,6 +111,16 @@ struct moe_cache_slru {
         tail[0] = n_real - 1;
         is_protected.assign(n_slots, false);
         missed_at.assign((size_t) n_layer*n_expert, 0);
+        // default to 16 tokens' worth of plan() calls
+        uint32_t win_tokens = 16;
+        if (const char * env = getenv("GGML_MOE_CACHE_MISS_WINDOW")) {
+            const int v = atoi(env);
+            if (v > 0) {
+                win_tokens = (uint32_t) v;
+            }
+        }
+        miss_window = win_tokens * (uint32_t) std::max(n_layer, 1);
+        win_tokens_report = win_tokens;
         seen.assign(n_expert, 0);
     }
 
@@ -921,8 +938,9 @@ struct llama_moe_cache::impl {
             if (n == 0) {
                 continue;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: miss profile: first-ever = %.1f%%, repeat within %u plans = %.1f%%, older = %.1f%% (of %zu uncached misses)\n",
-                100.0*q.n_miss_first/n, q.miss_window, 100.0*q.n_miss_window/n, 100.0*q.n_miss_far/n, n);
+            LLAMA_LOG_INFO("llama_moe_cache: miss profile: first-ever = %.1f%%, repeat within %u tokens (%u plans) = %.1f%%, older = %.1f%% (of %zu uncached misses)\n",
+                100.0*q.n_miss_first/n, q.win_tokens_report, q.miss_window,
+                100.0*q.n_miss_window/n, 100.0*q.n_miss_far/n, n);
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
