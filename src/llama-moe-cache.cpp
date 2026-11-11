@@ -70,6 +70,8 @@ struct moe_cache_slru {
     size_t                n_miss_window = 0;  // missed again within miss_window plan calls
     size_t                n_miss_far    = 0;  // missed before, but longer ago than that
     uint32_t              miss_window   = 16;
+    bool                  lru_insert    = false;  // GGML_MOE_CACHE_LRU_INSERT
+    bool                  do_validate   = false;  // GGML_MOE_CACHE_VALIDATE
 
     std::vector<uint32_t> seen; // [n_expert]
     uint32_t seen_gen = 0;
@@ -105,6 +107,48 @@ struct moe_cache_slru {
         seen.assign(n_expert, 0);
     }
 
+    // GGML_MOE_CACHE_VALIDATE=1: assert the SLRU lists are well formed. A doubly linked list
+    // with two segments and an LRU-end insertion point is easy to corrupt in a way that stays
+    // invisible (a wrong hit rate, not a crash), so this walks both lists and checks that every
+    // real slot appears exactly once, that prev/next agree, and that is_protected matches the
+    // segment the slot was actually found in.
+    void validate() const {
+        std::vector<int> seen_in(n_real, -1);
+        int32_t total = 0;
+        for (int segment = 0; segment < 2; ++segment) {
+            int32_t last = -1;
+            for (int32_t s = head[segment]; s >= 0; s = next[s]) {
+                GGML_ASSERT(s < n_real);
+                GGML_ASSERT(seen_in[s] == -1);        // no slot in two places, no cycles
+                GGML_ASSERT(prev[s] == last);          // prev agrees with the walk
+                GGML_ASSERT(is_protected[s] == (segment == 1));
+                seen_in[s] = segment;
+                last = s;
+                total++;
+            }
+            GGML_ASSERT(tail[segment] == last);        // tail is the end of the walk
+        }
+        GGML_ASSERT(total == n_real);                  // every real slot is in exactly one list
+        GGML_ASSERT(n_protected == (int32_t) std::count(seen_in.begin(), seen_in.end(), 1));
+    }
+
+    // Admission point for a miss. The upload itself is unavoidable -- the expert has to be in a
+    // slot to be computed this step -- so the only thing a policy can buy is not displacing a
+    // recurring expert with a one-shot.
+    //
+    // Default (lru_insert off) is plain SLRU: admit at the probation MRU end, which evicts the
+    // probation LRU entry even when the newcomer has never been seen before and the victim is a
+    // recurring expert merely waiting to be re-hit.
+    //
+    // With lru_insert, an expert that has NEVER missed before is admitted at the probation LRU
+    // end instead, making it the next victim unless it earns promotion by being hit again (which
+    // touch() handles). Experts with a miss history keep the MRU insertion point. This is the
+    // classic LRU-insertion-point policy and needs no extra segment or slots.
+    void admit(int32_t s, int32_t il, int32_t e) {
+        const bool unproven = lru_insert && missed_at[(size_t) il*n_expert + e] == 0;
+        move(s, false, unproven);
+    }
+
     // Classify a miss as one-shot or recurring. Called from BOTH miss paths: the miss stream is
     // identical whether the miss is uploaded (production) or computed on the CPU, and gating this
     // on cpu_miss meant the measurement only accrued in the one mode nobody runs.
@@ -121,9 +165,11 @@ struct moe_cache_slru {
     }
 
     // move slot s to the most recently used end of a segment
-    void move(int32_t s, bool protect) {
+    // at_lru: insert at the segment's LRU end (next to be evicted) instead of its MRU end.
+    // Used to admit unproven experts without displacing a recurring one -- see admit().
+    void move(int32_t s, bool protect, bool at_lru = false) {
         const bool from = is_protected[s];
-        if (from == protect && s == tail[from]) {
+        if (from == protect && s == (at_lru ? head[from] : tail[from])) {
             return;
         }
         if (prev[s] >= 0) {
@@ -137,14 +183,25 @@ struct moe_cache_slru {
             tail[from] = prev[s];
         }
 
-        prev[s] = tail[protect];
-        next[s] = -1;
-        if (tail[protect] >= 0) {
-            next[tail[protect]] = s;
-        } else {
+        if (at_lru) {
+            next[s] = head[protect];
+            prev[s] = -1;
+            if (head[protect] >= 0) {
+                prev[head[protect]] = s;
+            } else {
+                tail[protect] = s;
+            }
             head[protect] = s;
+        } else {
+            prev[s] = tail[protect];
+            next[s] = -1;
+            if (tail[protect] >= 0) {
+                next[tail[protect]] = s;
+            } else {
+                head[protect] = s;
+            }
+            tail[protect] = s;
         }
-        tail[protect] = s;
         is_protected[s] = protect;
         n_protected += int(protect) - int(from);
     }
@@ -284,6 +341,9 @@ struct moe_cache_slru {
 
                 classify_miss(il, e);
             }
+            if (do_validate) {
+                validate();
+            }
             return true;
         }
         // sorted misses usually get consecutive slots, so the uploads can be merged
@@ -298,9 +358,12 @@ struct moe_cache_slru {
             }
             key_of[s] = il*n_expert + e;
             slots[e] = s;
-            move(s, false);
+            admit(s, il, e);   // before classify_miss: admit() reads the history it overwrites
             fills.push_back({ e, s });
             classify_miss(il, e);
+        }
+        if (do_validate) {
+            validate();
         }
         return true;
     }
@@ -373,7 +436,8 @@ struct llama_moe_cache::impl {
 
     // CPU-miss mode is opt-in while it is being measured: GGML_MOE_CACHE_CPU_MISS=1, with an
     // optional admission budget in GGML_MOE_CACHE_FILL_BUDGET (experts admitted per layer per step).
-    bool cpu_miss = false;
+    bool cpu_miss   = false;
+    bool lru_insert = false;
 
     // GGML_MOE_CACHE_STATS_EVERY=N: log the hit rate and miss profile every N plan() calls
     uint64_t stats_every = 0;
@@ -423,6 +487,9 @@ struct llama_moe_cache::impl {
         }
         if (const char * env = getenv("GGML_MOE_CACHE_STATS_EVERY")) {
             stats_every = strtoull(env, nullptr, 10);
+        }
+        if (const char * env = getenv("GGML_MOE_CACHE_LRU_INSERT")) {
+            lru_insert = atoi(env) != 0;
         }
         if (cpu_miss) {
             // ggml_add_id indexes an expert bias by the TRUE expert id, not by the slot, so a
@@ -549,7 +616,8 @@ struct llama_moe_cache::impl {
             // `slots[e] >= dummy_base` always true (every expert reads as not resident, hit rate
             // 0.00%) and the pool-exhausted test always true (every miss is uploaded). MEASURED
             // that way round: 0 hits, 38772 misses, 102 GB uploaded, 7.78 t/s against 43.25.
-            g.slru.cpu_miss = cpu_miss;
+            g.slru.cpu_miss   = cpu_miss;
+            g.slru.lru_insert = lru_insert;
             if (const char * env = getenv("GGML_MOE_CACHE_FILL_BUDGET")) { g.slru.fill_budget = atoi(env); }
             g.slru.init(model.layers.size(), n_expert, g.n_slots, n_expert_used);
             // + one miss map per layer in CPU-miss mode; without this the device context runs out
