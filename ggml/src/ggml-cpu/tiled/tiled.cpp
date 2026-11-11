@@ -856,7 +856,9 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     const size_t nbw1 = (src1->type == vec_dot_type) ? nb11 : ggml_row_size(vec_dot_type, ne10);
     const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
 
-    const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+    // NUMA mirroring: read the expert weights from this thread's node-local copy. Returns
+    // src0->data unchanged when mirroring is disabled.
+    const char * src0_cur = (const char *) ggml_numa_mirror_local(src0->data) + cur_a * nb02;
 
     // this thread's workspace
     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
@@ -932,6 +934,11 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
     const int64_t TILE = 256;
     const int64_t MICRO = 16;
 
+    // NUMA mirroring: resolve once per chunk rather than per window, since the mirror copy
+    // is chosen by the running thread's node and that does not change mid-chunk. Returns
+    // src0->data unchanged when mirroring is disabled.
+    const char * const src0_data = (const char *) ggml_numa_mirror_local(src0->data);
+
     // 256-wide windows over the chunk. The iir1 window is additionally clamped at the
     // src1 batch (ne11) boundary: the tiles require a constant batch index (i12/i13)
     // within a window, so advance by the clamped end, not a fixed 256.
@@ -956,7 +963,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
         const int64_t i02 = i12 / r2;
         const int64_t i03 = i13 / r3;
 
-        const char * src0_row = (const char *) src0->data + i02 * src0->nb[2] + i03 * src0->nb[3];
+        const char * src0_row = src0_data + i02 * src0->nb[2] + i03 * src0->nb[3];
         char * dst_col = (char *) dst->data + i12 * nb2 + i13 * nb3;
 
         // rows[r] is the window's row r base block; the k-slab offset is applied in the unpack
