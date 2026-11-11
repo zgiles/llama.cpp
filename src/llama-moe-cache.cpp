@@ -436,8 +436,9 @@ struct llama_moe_cache::impl {
 
     // CPU-miss mode is opt-in while it is being measured: GGML_MOE_CACHE_CPU_MISS=1, with an
     // optional admission budget in GGML_MOE_CACHE_FILL_BUDGET (experts admitted per layer per step).
-    bool cpu_miss   = false;
-    bool lru_insert = false;
+    bool cpu_miss    = false;
+    bool lru_insert  = false;
+    bool do_validate = false;
 
     // GGML_MOE_CACHE_STATS_EVERY=N: log the hit rate and miss profile every N plan() calls
     uint64_t stats_every = 0;
@@ -490,6 +491,9 @@ struct llama_moe_cache::impl {
         }
         if (const char * env = getenv("GGML_MOE_CACHE_LRU_INSERT")) {
             lru_insert = atoi(env) != 0;
+        }
+        if (const char * env = getenv("GGML_MOE_CACHE_VALIDATE")) {
+            do_validate = atoi(env) != 0;
         }
         if (cpu_miss) {
             // ggml_add_id indexes an expert bias by the TRUE expert id, not by the slot, so a
@@ -616,8 +620,9 @@ struct llama_moe_cache::impl {
             // `slots[e] >= dummy_base` always true (every expert reads as not resident, hit rate
             // 0.00%) and the pool-exhausted test always true (every miss is uploaded). MEASURED
             // that way round: 0 hits, 38772 misses, 102 GB uploaded, 7.78 t/s against 43.25.
-            g.slru.cpu_miss   = cpu_miss;
-            g.slru.lru_insert = lru_insert;
+            g.slru.cpu_miss    = cpu_miss;
+            g.slru.lru_insert  = lru_insert;
+            g.slru.do_validate = do_validate;
             if (const char * env = getenv("GGML_MOE_CACHE_FILL_BUDGET")) { g.slru.fill_budget = atoi(env); }
             g.slru.init(model.layers.size(), n_expert, g.n_slots, n_expert_used);
             // + one miss map per layer in CPU-miss mode; without this the device context runs out
