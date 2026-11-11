@@ -7,6 +7,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -31,12 +32,24 @@ struct moe_cache_slru {
     bool    cpu_miss    = false;
     int32_t fill_budget = 2;  // max experts admitted per layer per step in CPU-miss mode
 
-    // the slot every non-resident expert points at in CPU-miss mode. The bank is zero-filled
-    // (ggml_backend_buffer_clear(.., 0)) and every quant type we serve dequantizes an all-zero
-    // block to 0.0, so the device pass yields up = gate = 0 -> silu(0)*0 = 0 -> down(0) = 0 for a
-    // miss. That is why no CUDA kernel has to learn about negative ids.
-    int32_t null_slot = -1;
-    int32_t n_real    = 0;  // slots the LRU may allocate; n_slots - 1 in CPU-miss mode
+    // CPU-miss mode points each non-resident expert at a zero-filled DUMMY slot, so the device
+    // pass yields up = gate = 0 -> silu(0)*0 = 0 -> down(0) = 0 for a miss (the bank is
+    // buffer_clear(0)'d and every quant type we serve dequantizes an all-zero block to 0.0).
+    //
+    // It must be a POOL of distinct slots, not one shared slot. CUDA's mul_mat_id requires that
+    // within a token the expert ids of its slots are all distinct -- top-k routing guarantees it,
+    // and the scatter path relies on it: it quantizes each token's activation once and scatters it
+    // to that token's slots through an inverse map that assumes unique destinations. Pointing every
+    // miss at ONE slot makes a token "select the same expert" many times, which collides those
+    // destinations. MEASURED: compute-sanitizer reports an invalid global write in
+    // quantize_mmq_q8_1 via quantize_scatter_mmq_q8_1_cuda.
+    //
+    // A pool fixes it without touching any CUDA kernel, because residency is a property of the
+    // EXPERT, not of the token: give each distinct missing expert its own dummy slot and a token's
+    // ids stay distinct automatically, since its selected experts already are.
+    int32_t dummy_base = -1;  // first dummy slot; the pool is [dummy_base, n_slots)
+    int32_t n_dummy    = 0;
+    int32_t n_real     = 0;   // slots the LRU may allocate: n_slots - n_dummy
 
     // probation and protected LRU lists; hits promote slots to the protected half
     std::vector<int32_t> prev;
@@ -62,7 +75,7 @@ struct moe_cache_slru {
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;
 
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t n_expert_used_hint) {
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
         // Reserve a real slot rather than appending one. Appending changed the expert view from
@@ -70,10 +83,14 @@ struct moe_cache_slru {
         // the over-read pad that CUDA MMQ relies on -- MEASURED to fault with an illegal memory
         // access even with the CPU pass disabled entirely. Reserving keeps every CUDA-visible shape
         // byte-identical to upstream at the cost of one cached expert out of ~7580.
-        n_real = cpu_miss ? n_slots - 1 : n_slots;
+        // worst case distinct misses in one step is max_batch tokens x n_expert_used experts;
+        // beyond that plan() admits the excess instead of running out of dummies
+        n_dummy    = cpu_miss ? std::min(n_slots/2, 32*n_expert_used_hint) : 0;
+        n_real     = n_slots - n_dummy;
+        dummy_base = cpu_miss ? n_real : INT32_MAX; // not -1: the residency test compares >= to it
+        GGML_ASSERT(!cpu_miss || (n_dummy > 0 && n_real > 0 && dummy_base > 0));
         slot_map.assign(n_layer, nullptr);
         miss_map.assign(n_layer, nullptr);
-        null_slot = cpu_miss ? n_slots - 1 : -1;
         key_of.assign(n_slots, -1);
         prev.resize(n_slots);
         next.resize(n_slots);
@@ -86,6 +103,21 @@ struct moe_cache_slru {
         is_protected.assign(n_slots, false);
         missed_at.assign((size_t) n_layer*n_expert, 0);
         seen.assign(n_expert, 0);
+    }
+
+    // Classify a miss as one-shot or recurring. Called from BOTH miss paths: the miss stream is
+    // identical whether the miss is uploaded (production) or computed on the CPU, and gating this
+    // on cpu_miss meant the measurement only accrued in the one mode nobody runs.
+    void classify_miss(int32_t il, int32_t e) {
+        uint32_t & last = missed_at[(size_t) il*n_expert + e];
+        if (last == 0) {
+            n_miss_first++;
+        } else if (n_plan - last <= miss_window) {
+            n_miss_window++;
+        } else {
+            n_miss_far++;
+        }
+        last = n_plan;
     }
 
     // move slot s to the most recently used end of a segment
@@ -172,13 +204,13 @@ struct moe_cache_slru {
 
         int32_t * slots = slot_map[il];
 
-        // A null-slotted expert is NOT resident, but null_slot is >= 0 and would therefore pass the
-        // `slots[e] >= 0` residency test below. Clear it here, for the experts selected this step,
-        // so residency stays a single comparison everywhere else. Entries left stale from earlier
+        // A dummy-slotted expert is NOT resident, but its slot index is >= 0 and would therefore
+        // pass the `slots[e] >= 0` residency test below. Clear it for the experts selected this
+        // step so residency stays one comparison everywhere else. Entries left stale from earlier
         // steps are never read: the device only gathers the rows named by this step's ids.
         if (cpu_miss) {
             for (int32_t e : uniq) {
-                if (slots[e] == null_slot) {
+                if (slots[e] >= dummy_base) {
                     slots[e] = -1;
                 }
             }
@@ -199,8 +231,9 @@ struct moe_cache_slru {
         // the protected half instead). Here a miss is pointed at the null slot, recorded in the
         // miss map for the CPU pass, and only a bounded number are admitted as an investment.
         if (cpu_miss) {
-            int32_t * misses = miss_map[il];
-            int32_t   budget = fill_budget;
+            int32_t * misses       = miss_map[il];
+            int32_t   budget       = fill_budget;
+            int32_t   n_dummy_used = 0;   // per layer, per step: each miss takes a distinct dummy
 
             // every expert not selected this step reads -1 from the miss map, so a stale entry
             // from an earlier step can never feed a row to the CPU pass
@@ -228,19 +261,28 @@ struct moe_cache_slru {
                         continue;
                     }
                 }
-                // not admitted: the device reads zeros from the null slot, the CPU computes the row
-                slots[e]  = null_slot;
+                // Not admitted. Give this expert its OWN dummy slot so no token ever repeats an
+                // expert id (see the pool comment above). If the pool is exhausted -- more distinct
+                // misses in one step than max_batch x n_expert_used -- fall back to admitting, which
+                // costs an upload but is always correct.
+                if (n_dummy_used >= n_dummy) {
+                    const int32_t s = victim(il, /* may_fail */ true);
+                    if (s >= 0) {
+                        if (key_of[s] >= 0) {
+                            slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
+                        }
+                        key_of[s] = il*n_expert + e;
+                        slots[e]  = s;
+                        move(s, false);
+                        fills.push_back({ e, s });
+                        continue;
+                    }
+                    return false; // no dummy and no victim: let the caller abort loudly
+                }
+                slots[e]  = dummy_base + n_dummy_used++;
                 misses[e] = e;
 
-                uint32_t & last = missed_at[(size_t) il*n_expert + e];
-                if (last == 0) {
-                    n_miss_first++;
-                } else if (n_plan - last <= miss_window) {
-                    n_miss_window++;
-                } else {
-                    n_miss_far++;
-                }
-                last = n_plan;
+                classify_miss(il, e);
             }
             return true;
         }
@@ -258,6 +300,7 @@ struct moe_cache_slru {
             slots[e] = s;
             move(s, false);
             fills.push_back({ e, s });
+            classify_miss(il, e);
         }
         return true;
     }
@@ -332,6 +375,10 @@ struct llama_moe_cache::impl {
     // optional admission budget in GGML_MOE_CACHE_FILL_BUDGET (experts admitted per layer per step).
     bool cpu_miss = false;
 
+    // GGML_MOE_CACHE_STATS_EVERY=N: log the hit rate and miss profile every N plan() calls
+    uint64_t stats_every = 0;
+    uint64_t n_planned   = 0;
+
     struct binding {
         int32_t il;
         int32_t ip;           // index of the bank
@@ -373,6 +420,9 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
         if (const char * env = getenv("GGML_MOE_CACHE_CPU_MISS")) {
             cpu_miss = atoi(env) != 0;
+        }
+        if (const char * env = getenv("GGML_MOE_CACHE_STATS_EVERY")) {
+            stats_every = strtoull(env, nullptr, 10);
         }
         if (cpu_miss) {
             // ggml_add_id indexes an expert bias by the TRUE expert id, not by the slot, so a
@@ -494,9 +544,14 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            g.slru.init(model.layers.size(), n_expert, g.n_slots);
+            // cpu_miss MUST be set before init(): init() sizes the dummy pool from it, and with it
+            // still false the pool is empty and dummy_base is -1 -- which makes the residency reset
+            // `slots[e] >= dummy_base` always true (every expert reads as not resident, hit rate
+            // 0.00%) and the pool-exhausted test always true (every miss is uploaded). MEASURED
+            // that way round: 0 hits, 38772 misses, 102 GB uploaded, 7.78 t/s against 43.25.
             g.slru.cpu_miss = cpu_miss;
             if (const char * env = getenv("GGML_MOE_CACHE_FILL_BUDGET")) { g.slru.fill_budget = atoi(env); }
+            g.slru.init(model.layers.size(), n_expert, g.n_slots, n_expert_used);
             // + one miss map per layer in CPU-miss mode; without this the device context runs out
             // of tensor metadata slots and ggml_new_tensor_2d returns null
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (cpu_miss ? g.layers.size() : 0);
@@ -726,6 +781,12 @@ struct llama_moe_cache::impl {
         ggml_backend_synchronize(backend);
 
         size_t n_hit = 0;
+        // llama-server never tears the model down, so a destructor-only report is unreadable in
+        // the configuration that matters. Dump every N plans when asked.
+        if (stats_every > 0 && ++n_planned % stats_every == 0) {
+            log_stats();
+        }
+
         if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
@@ -777,10 +838,10 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
 
-        // CPU-miss mode: how much of the miss stream is worth caching at all. A large "first"
-        // share means most misses are one-shot experts an admission doorkeeper should simply
-        // refuse; a large "window" share means the cache is evicting experts it will need again,
-        // which is a sizing or eviction problem instead.
+        // How much of the miss stream is worth caching at all. A large "first" share means most
+        // misses are one-shot experts an admission doorkeeper should simply refuse; a large
+        // "window" share means the cache is evicting experts it will need again, which is a
+        // sizing or eviction problem instead. Collected in every mode, not just CPU-miss.
         for (const group & g : groups) {
             const auto & q = g.slru;
             const size_t n = q.n_miss_first + q.n_miss_window + q.n_miss_far;
