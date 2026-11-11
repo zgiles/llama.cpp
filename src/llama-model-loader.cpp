@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
@@ -2288,6 +2291,109 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // PARALLEL PREPASS for host-buffer tensors.
+    //
+    // The serial loop below reads each host tensor with a blocking seek+read on one thread, which
+    // cannot keep a parallel filesystem or an NVMe array busy: measured here at ~0.9 GB/s against
+    // ~4 GB/s available, so a 381 GB model takes tens of minutes to load. These reads are mutually
+    // independent (distinct file offsets, distinct destination memory, destination already
+    // allocated), so they parallelise cleanly via read_raw_at, which is positioned and therefore
+    // does not touch the shared file offset.
+    //
+    // Deliberately narrow. A tensor is only eligible when it needs no staging, no transform and no
+    // ordering: host buffer, already allocated, not mmap (mmap does not read at all -- it faults
+    // lazily), not a TP shard (those go through a strided gather and a backend set so a repack
+    // buffer transforms them), not direct I/O (pread there needs aligned buffers and offsets), and
+    // not check_tensors (which owns its own async validation). Everything else falls through to
+    // the serial loop unchanged.
+    std::unordered_set<const ggml_tensor *> preloaded;
+    const int n_load_threads = [&]() -> int {
+        if (use_mmap || check_tensors) {
+            return 1;
+        }
+        const char * env = getenv("LLAMA_LOAD_THREADS");
+        if (env == nullptr) {
+            return 1;  // opt-in until measured; see LLAMA_LOAD_THREADS
+        }
+        const int n = atoi(env);
+        return std::max(1, std::min(n, 64));
+    }();
+
+    if (n_load_threads > 1) {
+        struct load_job { ggml_tensor * tensor; llama_file * file; size_t offs; size_t size; };
+        std::vector<load_job> jobs;
+        for (ggml_tensor * cur : tensors) {
+            const auto * weight = get_weight(ggml_get_name(cur));
+            if (weight == nullptr || cur->buffer == nullptr || cur->data == nullptr) {
+                continue;
+            }
+            if (!ggml_backend_buffer_is_host(cur->buffer)) {
+                continue;
+            }
+            // Mirror the serial loop's `from_mapping = use_mmap || lazy.has(cur)` exactly. A lazy
+            // tensor is served from an mmap even when use_mmap is false, and its buffer type is
+            // the plain CPU one, so it LOOKS like an ordinary host tensor here. Reading it eagerly
+            // would both fault in the whole thing -- precisely what lazy exists to avoid, e.g. a
+            // 105 GiB Engram table -- and write into the mapped region. Today such tensors also
+            // have data == nullptr until ggml_backend_tensor_alloc runs inside the loop, so the
+            // check above happens to exclude them, but that is allocation order, not a guarantee.
+            if (lazy.has(cur)) {
+                continue;
+            }
+            if (tp_plans.find(ggml_get_name(cur)) != tp_plans.end()) {
+                continue;
+            }
+            llama_file * f = files.at(weight->idx).get();
+            if (f->read_alignment() != 1) {
+                continue;  // direct I/O: positioned reads need alignment, leave to the serial path
+            }
+            jobs.push_back({ cur, f, weight->offs, ggml_nbytes(cur) });
+        }
+
+        if (!jobs.empty()) {
+            // biggest first, so the tail of the run is small jobs and threads finish together
+            std::stable_sort(jobs.begin(), jobs.end(),
+                [](const load_job & a, const load_job & b) { return a.size > b.size; });
+
+            LLAMA_LOG_INFO("%s: loading %zu host tensors with %d threads\n",
+                __func__, jobs.size(), n_load_threads);
+
+            std::atomic<size_t> next_job{0};
+            std::mutex err_mutex;
+            std::string err;
+            std::vector<std::thread> workers;
+            for (int t = 0; t < n_load_threads; ++t) {
+                workers.emplace_back([&]() {
+                    for (;;) {
+                        const size_t i = next_job.fetch_add(1);
+                        if (i >= jobs.size()) {
+                            return;
+                        }
+                        const load_job & j = jobs[i];
+                        try {
+                            j.file->read_raw_at(j.tensor->data, j.size, j.offs);
+                        } catch (const std::exception & e) {
+                            std::lock_guard<std::mutex> lock(err_mutex);
+                            if (err.empty()) {
+                                err = format("tensor '%s': %s", ggml_get_name(j.tensor), e.what());
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+            if (!err.empty()) {
+                throw std::runtime_error(format("parallel tensor load failed: %s", err.c_str()));
+            }
+            for (const load_job & j : jobs) {
+                preloaded.insert(j.tensor);
+            }
+        }
+    }
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     std::vector<no_init<uint8_t>> read_buf;
     for (struct ggml_tensor * cur : tensors) {
@@ -2359,8 +2465,10 @@ bool llama_model_loader::load_all_data(
                 }
                 ggml_backend_tensor_set(cur, shard.data(), 0, n_size);
             } else if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                if (preloaded.find(cur) == preloaded.end()) {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+                }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));

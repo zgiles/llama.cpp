@@ -437,6 +437,45 @@ int llama_file::file_id() const {
 #endif
 }
 
+void llama_file::read_raw_at(void * ptr, size_t len, size_t offset) const {
+    if (len == 0) {
+        return;
+    }
+    char * dst = (char *) ptr;
+#ifdef _WIN32
+    HANDLE h = pimpl->fp_win32;
+    while (len > 0) {
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) (offset & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD) (offset >> 32);
+        const DWORD want = (DWORD) std::min<size_t>(len, 64u*1024u*1024u);
+        DWORD got = 0;
+        if (!ReadFile(h, dst, want, &got, &ov)) {
+            throw std::runtime_error(format("positioned read failed: %s", llama_format_win_err(GetLastError()).c_str()));
+        }
+        if (got == 0) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        dst += got; len -= got; offset += got;
+    }
+#else
+    const int fd = file_id();
+    while (len > 0) {
+        const ssize_t got = pread(fd, dst, len, (off_t) offset);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error(format("positioned read failed: %s", strerror(errno)));
+        }
+        if (got == 0) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        dst += got; len -= (size_t) got; offset += (size_t) got;
+    }
+#endif
+}
+
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 #ifdef _WIN32

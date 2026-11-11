@@ -30,6 +30,10 @@ struct llama_file {
     void seek(size_t offset, int whence) const;
 
     void read_raw(void * ptr, size_t len);
+    // Positioned read. Does NOT touch the shared file offset, so several threads may call it
+    // concurrently on one llama_file -- which is what lets load_all_data read host tensors in
+    // parallel. Not valid on a direct-I/O handle (see read_aligned_chunk for that).
+    void read_raw_at(void * ptr, size_t len, size_t offset) const;
     void read_raw_unsafe(void * ptr, size_t len);
     void read_aligned_chunk(void * dest, size_t size);
     uint32_t read_u32();
