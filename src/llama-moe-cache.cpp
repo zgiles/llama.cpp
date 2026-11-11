@@ -312,7 +312,7 @@ struct moe_cache_slru {
                         }
                         key_of[s] = il*n_expert + e;
                         slots[e]  = s;
-                        move(s, false);
+                        admit(s, il, e);
                         fills.push_back({ e, s });
                         budget--;
                         continue;
@@ -330,7 +330,7 @@ struct moe_cache_slru {
                         }
                         key_of[s] = il*n_expert + e;
                         slots[e]  = s;
-                        move(s, false);
+                        admit(s, il, e);
                         fills.push_back({ e, s });
                         continue;
                     }
