@@ -740,6 +740,11 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    sampling.reserved_nodes.clear();
+    for (const auto & [seq_id, sampler] : sampling.samplers) {
+        sampling.reserved_nodes[seq_id] = llama_sampler_backend_n_nodes(sampler);
+    }
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -1436,6 +1441,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler->iface->backend_apply &&
         llama_sampler_chain_n(sampler) > 0;
 
+    // A new reserve rebuilds the scheduler and re-measures every graph -- MEASURED ~0.3 s, and
+    // llama-server installs a fresh chain for EVERY request, so it added ~0.3 s to every warm TTFT
+    // (80K agent session: 1.36 vs 1.04 s). It is needed only when the graph can outgrow the node
+    // budget reserved for this seq's sampler (graph_max_nodes); compute buffers that turn out too
+    // small are re-allocated by the scheduler on demand, and the graph itself is rebuilt anyway
+    // because graph reuse compares the sampler pointers. Removing a sampler never needs one.
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
@@ -1443,7 +1454,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        const auto it = sampling.reserved_nodes.find(seq_id);
+        if (it == sampling.reserved_nodes.end() || llama_sampler_backend_n_nodes(sampler) > it->second) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -1451,18 +1465,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
-        }
-
         sampling.samplers.erase(seq_id);
 
         return false;
     }
 
     sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
 
     return true;
 }

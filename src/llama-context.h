@@ -331,6 +331,10 @@ private:
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
+        // backend graph nodes of each seq's sampler when the scheduler was last reserved: a chain that
+        // fits in them does not need a new reserve (see set_sampler)
+        std::map<llama_seq_id, uint32_t> reserved_nodes;
+
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
         buffer_view<float>       probs      = {nullptr, 0};
