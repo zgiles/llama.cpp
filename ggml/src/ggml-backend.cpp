@@ -1228,6 +1228,8 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
+    ggml_backend_sched_copy_callback callback_copy_early;
+    void * callback_copy_early_user_data;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -2097,6 +2099,17 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return;
     }
 
+    // The early copy callback runs BEFORE the wait below. It is for callbacks that write dst only with
+    // copies queued on the split backend's own stream -- ordered after every earlier use of input_cpy
+    // -- and that synchronize themselves before reading device data. For them the full synchronize
+    // only stalls the host, and with it any host work the callback means to overlap with the device
+    // (the MoE cache's async CPU pass). Only without events: with events the wait is a device-side one.
+    if (sched->callback_copy_early != NULL && ggml_backend_sched_is_host_weight(input) &&
+        sched->events[split_backend_id][sched->cur_copy] == NULL &&
+        sched->callback_copy_early(split_backend, input, input_cpy, &split->graph, sched->callback_copy_early_user_data)) {
+        return;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2413,6 +2426,12 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_copy_callback_early(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_copy_early = callback;
+    sched->callback_copy_early_user_data = user_data;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

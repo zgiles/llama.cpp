@@ -378,6 +378,13 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // Same, but called BEFORE the scheduler waits for the split backend to finish its previous work
+    // (single-copy schedulers only; with events it is skipped and the regular callback is used).
+    // Only for callbacks that write `dst` with async copies on `backend` (stream-ordered) and that
+    // synchronize `backend` themselves before reading any device data. Returning false falls back
+    // to the wait and the regular callback.
+    GGML_API void                 ggml_backend_sched_set_copy_callback_early(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
