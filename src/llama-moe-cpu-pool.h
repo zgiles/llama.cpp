@@ -188,13 +188,37 @@ struct moe_cpu_job {
     ggml_to_float_t    tf_gate = nullptr, tf_up = nullptr, tf_down = nullptr;
 };
 
-// A small pool of threads that SPIN between jobs (with a sleep fallback after spin_ns of idling),
-// so a job dispatched once per layer, ~0.5 ms apart during decode, starts within ~1 us instead of
-// paying a futex wake-up for every worker.
+// One queued unit of work. Either a ready job (post()), or a DEFERRED one (post_deferred()): pool
+// thread 0 first waits until *flag_in reaches seq -- written by a device stream once the job's inputs
+// have landed in host memory -- then calls setup() to build the job, and the last thread to finish
+// sets *flag_out = seq, which a device stream may be waiting on. The poster never blocks.
+struct moe_cpu_task {
+    const moe_cpu_job * job = nullptr;
+    const volatile uint32_t * flag_in  = nullptr;
+    uint32_t                * flag_out = nullptr;
+    uint32_t seq = 0;
+    void (*setup)(void * ctx, moe_cpu_task & t) = nullptr;
+    void * ctx = nullptr;
+    int    il  = -1;
+
+    // owned by deferred tasks, sized by setup() on first use
+    moe_cpu_job          own;
+    std::vector<uint8_t> xq, xq2, hq;
+    std::vector<float>   hf, ybuf;
+};
+
+// A pool of threads that SPIN between jobs (with a sleep fallback after spin_ns of idling), so a job
+// dispatched once per layer starts within ~1 us instead of paying a futex wake-up for every worker.
+// Jobs are a FIFO ring; every thread runs every job. All counters are monotonic -- job g (1-based)
+// passes a barrier when its counter reaches g*n_threads -- so consecutive jobs need no resets and a
+// fast thread can start job g+1 while a slow one finishes job g.
 struct moe_cpu_pool {
+    static constexpr int ring_size = 128;
+
     int n_threads = 0;
     uint64_t spin_ns = 0;
     std::vector<std::thread> threads;
+    std::vector<moe_cpu_task> ring;
 
     // Every hot atomic on its OWN cache line, and every waiter spins on a flag written ONCE per
     // phase, never on a counter that each thread increments. MEASURED 2026-11-28 (bench-moe-pool, 44
@@ -202,20 +226,23 @@ struct moe_cpu_pool {
     // the same for 3 experts of work as for 10, ~11 us per thread -- because each worker's fetch_add
     // on `finished` had to pull the line from 40+ cores spinning on `gen` beside it, half of them
     // across the socket link.
-    alignas(64) const moe_cpu_job * job = nullptr;  // written by post() just before gen
-    std::atomic<uint64_t> gen      { 0 };            // job sequence; idle workers spin here
-    alignas(64) std::atomic<int>      arrived  { 0 };  // phase 1 arrivals (RMW only)
-    alignas(64) std::atomic<uint64_t> bar_gen  { 0 };  // = gen once all arrived; barrier waiters spin here
-    alignas(64) std::atomic<int>      arrived2 { 0 };  // mode 2: arrivals after the parallel quantize
-    alignas(64) std::atomic<uint64_t> bar2_gen { 0 };
-    alignas(64) std::atomic<int>      finished { 0 };  // phase 2 completions (RMW only)
-    alignas(64) std::atomic<uint64_t> done_gen { 0 };  // = gen once all finished; the poster spins here
-    alignas(64) std::atomic<uint64_t> t_done   { 0 };
-    alignas(64) std::atomic<uint64_t> t_start  { 0 };  // first worker to pick the job up
-    alignas(64) std::atomic<uint64_t> t_last_start { 0 };  // last worker to pick it up
-    alignas(64) std::atomic<uint64_t> t_bar    { 0 };  // last worker through phase 1
-    alignas(64) std::atomic<bool>     stop     { false };
-    uint64_t posted = 0;                               // poster-side copy of the current gen
+    alignas(64) std::atomic<uint64_t> gen       { 0 };  // jobs posted; idle workers spin here
+    alignas(64) std::atomic<uint64_t> setup_gen { 0 };  // = g once thread 0 has set job g up
+    alignas(64) std::atomic<uint64_t> arrived   { 0 };  // phase 1 arrivals (RMW only)
+    alignas(64) std::atomic<uint64_t> bar_gen   { 0 };  // = g once all arrived; barrier waiters spin here
+    alignas(64) std::atomic<uint64_t> arrived2  { 0 };  // arrivals after the parallel quantize
+    alignas(64) std::atomic<uint64_t> bar2_gen  { 0 };
+    alignas(64) std::atomic<uint64_t> finished  { 0 };  // phase 2 completions (RMW only)
+    alignas(64) std::atomic<uint64_t> done_gen  { 0 };  // = g once all finished; the poster spins here
+    alignas(64) std::atomic<uint64_t> t_done    { 0 };
+    alignas(64) std::atomic<uint64_t> t_start   { 0 };  // thread 0 done with setup
+    alignas(64) std::atomic<uint64_t> t_last_start { 0 };
+    alignas(64) std::atomic<uint64_t> t_bar     { 0 };  // last worker through phase 1
+    alignas(64) std::atomic<bool>     stop      { false };
+    uint64_t posted = 0;                                // poster-side copy of gen
+    // deferred jobs with misses: flag seen -> set up, and flag seen -> done (ns sums), for stats
+    alignas(64) std::atomic<uint64_t> d_setup_ns { 0 }, d_job_ns { 0 }, d_n { 0 };
+    uint64_t t_flag = 0; // thread 0 only, read by the last finisher after the finished barrier
 
     // debug (bench): per-thread phase-2 begin/end, written only when dbg_p2 is non-empty
     std::vector<uint64_t> dbg_p2b, dbg_p2e;
@@ -224,7 +251,7 @@ struct moe_cpu_pool {
     std::condition_variable cv;
     std::atomic<int>        n_sleeping { 0 };
 
-    moe_cpu_pool(int n, uint64_t spin_ns, const std::vector<int> & cpus) : n_threads(n), spin_ns(spin_ns) {
+    moe_cpu_pool(int n, uint64_t spin_ns, const std::vector<int> & cpus) : n_threads(n), spin_ns(spin_ns), ring(ring_size) {
         for (int i = 0; i < n; ++i) {
             threads.emplace_back([this, i] { worker(i); });
 #if defined(__linux__)
@@ -251,14 +278,15 @@ struct moe_cpu_pool {
         }
     }
 
-    // the caller must have waited for the previous job
-    void post(const moe_cpu_job * j) {
-        job = j;
-        arrived.store(0, std::memory_order_relaxed);
-        arrived2.store(0, std::memory_order_relaxed);
-        finished.store(0, std::memory_order_relaxed);
-        t_start.store(0, std::memory_order_relaxed);
-        t_last_start.store(0, std::memory_order_relaxed);
+    // the next free task of the ring (waits if every slot still holds an unfinished job)
+    moe_cpu_task & next_task() {
+        while (posted - done_gen.load(std::memory_order_acquire) >= (uint64_t) ring_size) {
+            MOE_CPU_PAUSE();
+        }
+        return ring[posted % ring_size];
+    }
+
+    void publish() {
         posted = gen.fetch_add(1, std::memory_order_seq_cst) + 1;
         if (n_sleeping.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mtx);
@@ -266,8 +294,36 @@ struct moe_cpu_pool {
         }
     }
 
+    void post(const moe_cpu_job * j) {
+        moe_cpu_task & t = next_task();
+        t.job = j;
+        t.flag_in = nullptr;
+        t.flag_out = nullptr;
+        t.setup = nullptr;
+        publish();
+    }
+
+    // returns the job number (compare with done_gen)
+    uint64_t post_deferred(const volatile uint32_t * flag_in, uint32_t * flag_out, uint32_t seq,
+                           void (*setup)(void *, moe_cpu_task &), void * ctx, int il) {
+        moe_cpu_task & t = next_task();
+        t.job = nullptr;
+        t.flag_in = flag_in;
+        t.flag_out = flag_out;
+        t.seq = seq;
+        t.setup = setup;
+        t.ctx = ctx;
+        t.il = il;
+        publish();
+        return posted;
+    }
+
     bool done() const {
         return done_gen.load(std::memory_order_acquire) == posted;
+    }
+
+    bool done(uint64_t g) const {
+        return done_gen.load(std::memory_order_acquire) >= g;
     }
 
     void wait() const {
@@ -276,19 +332,24 @@ struct moe_cpu_pool {
         }
     }
 
+    void wait(uint64_t g) const {
+        while (!done(g)) {
+            MOE_CPU_PAUSE();
+        }
+    }
+
     void worker(int ith) {
 #if defined(__x86_64__) || defined(_M_X64)
-        // flush-to-zero + denormals-are-zero (MXCSR bits 15 and 6), unless GGML_MOE_CPU_NO_FTZ:
-        // A/B switch while the phase-2 slowdown is being bisected
+        // flush-to-zero + denormals-are-zero (MXCSR bits 15 and 6), unless GGML_MOE_CPU_NO_FTZ
         if (!getenv("GGML_MOE_CPU_NO_FTZ")) {
             _mm_setcsr(_mm_getcsr() | 0x8040);
         }
 #endif
-        uint64_t seen = 0;
+        uint64_t g = 0; // jobs this thread has run
         while (true) {
             uint64_t t0 = 0;
             int spins = 0;
-            while (gen.load(std::memory_order_acquire) == seen) {
+            while (gen.load(std::memory_order_acquire) == g) {
                 if (stop.load(std::memory_order_relaxed)) {
                     return;
                 }
@@ -301,7 +362,7 @@ struct moe_cpu_pool {
                     } else if (t - t0 > spin_ns) {
                         std::unique_lock<std::mutex> lk(mtx);
                         n_sleeping.fetch_add(1, std::memory_order_seq_cst);
-                        cv.wait(lk, [&] { return gen.load(std::memory_order_seq_cst) != seen || stop.load(); });
+                        cv.wait(lk, [&] { return gen.load(std::memory_order_seq_cst) != g || stop.load(); });
                         n_sleeping.fetch_sub(1, std::memory_order_seq_cst);
                         t0 = 0;
                     }
@@ -310,20 +371,56 @@ struct moe_cpu_pool {
             if (stop.load()) {
                 return;
             }
-            seen = gen.load(std::memory_order_acquire);
-            {
-                const uint64_t t = moe_now_ns();
-                uint64_t z = 0;
-                t_start.compare_exchange_strong(z, t);
-                uint64_t prev = t_last_start.load(std::memory_order_relaxed);
-                while (prev < t && !t_last_start.compare_exchange_weak(prev, t)) {}
+            const uint64_t my = g + 1;
+            moe_cpu_task & task = ring[g % ring_size];
+            if (ith == 0) {
+                if (task.flag_in != nullptr) {
+                    // the device writes the flag once the inputs are in host memory
+                    while ((int32_t) (*task.flag_in - task.seq) < 0) {
+                        if (stop.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        MOE_CPU_PAUSE();
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    t_flag = moe_now_ns();
+                    task.setup(task.ctx, task);
+                    if (task.job->n_miss > 0) {
+                        d_setup_ns.fetch_add(moe_now_ns() - t_flag, std::memory_order_relaxed);
+                    }
+                    if (task.job->n_miss == 0 && task.flag_out != nullptr) {
+                        // nothing to compute (setup zeroed the output): release the device now
+                        __atomic_store_n(task.flag_out, task.seq, __ATOMIC_RELEASE);
+                    }
+                }
+                t_start.store(moe_now_ns(), std::memory_order_relaxed);
+                t_last_start.store(moe_now_ns(), std::memory_order_relaxed);
+                setup_gen.store(my, std::memory_order_release);
+            } else {
+                while (setup_gen.load(std::memory_order_acquire) < my) {
+                    if (stop.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    MOE_CPU_PAUSE();
+                }
             }
-            run(*job, ith, seen);
-            if (finished.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads) {
-                finish(*job);
+            const moe_cpu_job & j = *task.job;
+            run(j, ith, my);
+            if (finished.fetch_add(1, std::memory_order_acq_rel) + 1 == my*(uint64_t) n_threads) {
+                if (j.n_miss > 0) {
+                    finish(j);
+                }
                 t_done.store(moe_now_ns(), std::memory_order_release);
-                done_gen.store(seen, std::memory_order_release);
+                if (task.flag_in != nullptr && j.n_miss > 0) {
+                    d_job_ns.fetch_add(moe_now_ns() - t_flag, std::memory_order_relaxed);
+                    d_n.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (task.flag_out != nullptr) {
+                    __atomic_store_n(task.flag_out, task.seq, __ATOMIC_RELEASE);
+                }
+                done_gen.store(my, std::memory_order_release);
             }
+            g = my;
         }
     }
 
@@ -356,7 +453,23 @@ struct moe_cpu_pool {
         }
     }
 
+    void barrier(std::atomic<uint64_t> & cnt, std::atomic<uint64_t> & bgen, uint64_t my_gen) {
+        if (cnt.fetch_add(1, std::memory_order_acq_rel) + 1 == my_gen*(uint64_t) n_threads) {
+            bgen.store(my_gen, std::memory_order_release);
+        } else {
+            while (bgen.load(std::memory_order_acquire) < my_gen) {
+                MOE_CPU_PAUSE();
+            }
+        }
+    }
+
     void run(const moe_cpu_job & j, int ith, uint64_t my_gen) {
+        if (j.n_miss == 0) {
+            // keep the monotonic barrier counters in step with the job count
+            barrier(arrived, bar_gen, my_gen);
+            barrier(arrived2, bar2_gen, my_gen);
+            return;
+        }
         const int nth = n_threads;
         const int nd  = node_of_this_thread(j.n_nodes);
 
@@ -428,16 +541,18 @@ struct moe_cpu_pool {
             }
         }
 
-        if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == my_gen*(uint64_t) nth) {
             t_bar.store(moe_now_ns(), std::memory_order_relaxed);
             bar_gen.store(my_gen, std::memory_order_release);
         } else {
-            while (bar_gen.load(std::memory_order_acquire) != my_gen) {
+            while (bar_gen.load(std::memory_order_acquire) < my_gen) {
                 MOE_CPU_PAUSE();
             }
         }
 
-        if (j.mode == 2 && !j.f32) {
+        // the second barrier runs for EVERY job (the counters are monotonic), the quantize only in mode 2
+        {
+            if (j.mode == 2 && !j.f32 && j.n_miss > 0) {
             // quantize h to the down projection's vec_dot type in parallel, block by block, so phase 2
             // copies 680 bytes per miss instead of 2.5 KB of F32 (the copy is contended, see below)
             const int nb = j.n_ff / j.blk;
@@ -449,10 +564,11 @@ struct moe_cpu_pool {
                 const int k = i % nb;
                 j.q_h(j.hf + (size_t) m*j.n_ff + k*j.blk, j.hq + m*j.hq_row + k*j.blk_bytes, j.blk);
             }
-            if (arrived2.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
+            }
+            if (arrived2.fetch_add(1, std::memory_order_acq_rel) + 1 == my_gen*(uint64_t) nth) {
                 bar2_gen.store(my_gen, std::memory_order_release);
             } else {
-                while (bar2_gen.load(std::memory_order_acquire) != my_gen) {
+                while (bar2_gen.load(std::memory_order_acquire) < my_gen) {
                     MOE_CPU_PAUSE();
                 }
             }

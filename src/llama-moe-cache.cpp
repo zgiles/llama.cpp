@@ -892,7 +892,7 @@ struct llama_moe_cache::impl {
         }
         ctx_host  = init_ctx(n_tensors_host);
         if (n_tensors_out > 0) {
-            ctx_out = init_ctx(n_tensors_out);
+            ctx_out = init_ctx(n_tensors_out + 1); // + the autonomous mode's pinned buffers
         }
         ctx_views = init_ctx(2);
 
@@ -945,6 +945,10 @@ struct llama_moe_cache::impl {
                         l.cpu_out = ggml_new_tensor_2d(ctx_out.get(), GGML_TYPE_F32, down->ne[1], 1);
                         ggml_format_name(l.cpu_out, "moe_cache.cpu_out-%d", il);
                         cpu_out_of[l.cpu_out] = il;
+                        // autonomous mode, per layer: x, w, ids, view, two flags (each 64-byte aligned)
+                        au_stride = std::max(au_stride, GGML_PAD(down->ne[1]*sizeof(float), 64) +
+                            2*GGML_PAD((size_t) std::max<int64_t>(n_expert_used, 1)*sizeof(int32_t), 64) +
+                            GGML_PAD((size_t) g.ref[0]->ne[2]*sizeof(int32_t), 64) + 128);
                         if (buft_out == nullptr) {
                             // PINNED host memory: an async upload from pageable memory makes CUDA
                             // synchronize the stream first, which would serialize the CPU pass
@@ -972,6 +976,10 @@ struct llama_moe_cache::impl {
             }
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
+        if (ctx_out && au_stride > 0) {
+            au_buf = ggml_new_tensor_1d(ctx_out.get(), GGML_TYPE_I8, (int64_t) (au_stride*layers.size()));
+            ggml_set_name(au_buf, "moe_cache.autonomous");
+        }
         if (ctx_out) {
             buf_out = llama_memory_bufs::alloc_buf(ctx_out.get(), buft_out, no_alloc, "MoE cache CPU results");
             if (!no_alloc) {
@@ -1002,6 +1010,45 @@ struct llama_moe_cache::impl {
             }
             pool = std::make_unique<moe_cpu_pool>(pool_threads, pool_spin_ns, pool_cpus);
             pool->cpu_node = cpu_node;
+
+            // GPU-autonomous decode: needs pinned buffers and the device's stream memory ops
+            const char * env_au = getenv("GGML_MOE_CPU_AUTONOMOUS");
+            if ((env_au == nullptr || atoi(env_au) != 0) && au_buf != nullptr && buft_out != ggml_backend_cpu_buffer_type() &&
+                    n_expert_used > 0) {
+                bool ok = true;
+                for (const device & d : devices) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                    stream_wait_t  w  = reg ? (stream_wait_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_wait_u32")  : nullptr;
+                    stream_write_t wr = reg ? (stream_write_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_write_u32") : nullptr;
+                    ok = ok && w != nullptr && wr != nullptr && (s_wait == nullptr || s_wait == w);
+                    s_wait = w;
+                    s_write = wr;
+                }
+                auton = ok;
+            }
+            if (auton) {
+                au.resize(layers.size());
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    if (layers[il].cpu_out == nullptr) {
+                        continue;
+                    }
+                    uint8_t * p = (uint8_t *) au_buf->data + il*au_stride;
+                    const size_t n_embd   = layers[il].cpu_out->ne[0];
+                    const size_t n_expert = groups[layers[il].ig].ref[0]->ne[2];
+                    au_layer & a = au[il];
+                    a.x    = (float *)   p; p += GGML_PAD(n_embd*sizeof(float), 64);
+                    a.w    = (float *)   p; p += GGML_PAD(n_expert_used*sizeof(int32_t), 64);
+                    a.ids  = (int32_t *) p; p += GGML_PAD(n_expert_used*sizeof(int32_t), 64);
+                    a.view = (int32_t *) p; p += GGML_PAD(n_expert*sizeof(int32_t), 64);
+                    a.flag_in  = (uint32_t *) p; p += 64;
+                    a.flag_out = (uint32_t *) p;
+                    *a.flag_in = *a.flag_out = 0;
+                }
+            }
+            LLAMA_LOG_INFO("%s: async CPU-miss mode: %s\n", __func__, auton ?
+                "GPU-autonomous decode (device-side waits on pool flags, cache planning one token behind)" :
+                "graph thread syncs per layer (GGML_MOE_CPU_AUTONOMOUS=0 or no stream memory ops)");
             LLAMA_LOG_INFO("%s: async CPU-miss mode: %d spinning threads (spin %.1f ms)%s%s\n", __func__,
                 pool_threads, pool_spin_ns/1e6, pool_cpus.empty() ? "" : ", pinned to GGML_MOE_CPU_CPUS=",
                 pool_cpus.empty() ? "" : getenv("GGML_MOE_CPU_CPUS"));
@@ -1036,8 +1083,13 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
-        if (pool) {
+        if (pool && !auton) {
             pool->wait();
+        }
+        log_stats();
+        if (pool) {
+            // autonomous: a job can only be outstanding if a graph was abandoned mid-token; its
+            // thread 0 waits for a flag no device will write, and the pool's stop flag ends that
             pool.reset();
         }
 #if defined(__linux__)
@@ -1045,7 +1097,6 @@ struct llama_moe_cache::impl {
             munmap(p, sz);
         }
 #endif
-        log_stats();
     }
 
     ggml_tensor * get_cpu_out(int32_t il, int64_t n_tokens) const {
@@ -1085,37 +1136,37 @@ struct llama_moe_cache::impl {
     }
 
     // slot-map callback, after plan(): build the job for this token's misses and start it
-    void post_cpu_job(layer & l, int32_t il) {
-        const uint64_t tp0 = hprof ? moe_now_ns() : 0;
-        const group & g = groups[l.ig];
-        const int32_t * slots = g.slru.slot_map[il];
-        float * out = (float *) l.cpu_out->data;
+    // Fill `job` with the misses among ids: experts whose slot in `slots` is a dummy (>= dummy_base).
+    // Returns the number of misses; with none, out is zeroed and job.n_miss is 0. Called on the graph
+    // thread (post_cpu_job) and on pool thread 0 (setup_task), so it only reads state that is fixed
+    // while jobs are in flight, plus the buffers it is given.
+    int build_job(moe_cpu_job & job, const layer & l, const int32_t * ids, size_t n_ids, const float * w,
+                  const float * x, const int32_t * slots, int32_t dummy_base, float * out,
+                  std::vector<uint8_t> & xqg, std::vector<uint8_t> & xqu, std::vector<uint8_t> & hqv,
+                  std::vector<float> & hfv, std::vector<float> & yv) const {
         const int n_embd = (int) l.cpu_out->ne[0];
 
         job.n_nodes = mirror.empty() ? 1 : n_nodes;
         int n_miss = 0;
-        for (size_t k = 0; k < ids.size(); ++k) {
+        for (size_t k = 0; k < n_ids; ++k) {
             const int32_t e = ids[k];
-            if (slots[e] >= g.slru.dummy_base) {
+            if (slots[e] >= dummy_base) {
                 GGML_ASSERT(n_miss < moe_cpu_job::max_miss);
                 for (int nd = 0; nd < job.n_nodes; ++nd) {
                     job.gate[nd][n_miss] = expert_base(l.agate, nd) + e*l.agate->nb[2];
                     job.up  [nd][n_miss] = expert_base(l.aup,   nd) + e*l.aup->nb[2];
                     job.down[nd][n_miss] = expert_base(l.adown, nd) + e*l.adown->nb[2];
                 }
-                job.wt  [n_miss] = wbuf[k];
+                job.wt[n_miss] = w[k];
                 n_miss++;
             }
         }
-        ast.steps++;
-        l.out_ready = true;
+        job.n_miss = n_miss;
         if (n_miss == 0) {
             memset(out, 0, n_embd*sizeof(float));
-            l.job_live = false;
-            return;
+            return 0;
         }
 
-        const uint64_t tp1 = hprof ? moe_now_ns() : 0;
         const auto * tr_gate = ggml_get_type_traits_cpu(l.agate->type);
         const auto * tr_up   = ggml_get_type_traits_cpu(l.aup->type);
         const auto * tr_down = ggml_get_type_traits_cpu(l.adown->type);
@@ -1124,65 +1175,213 @@ struct llama_moe_cache::impl {
         const ggml_type vt_down = tr_down->vec_dot_type;
         const int n_ff = (int) l.adown->ne[0];
 
-        xq_gate.resize(ggml_row_size(vt_gate, n_embd));
-        xq_up.resize(ggml_row_size(vt_up, n_embd));
         // Q8_K (the vec_dot type of the K-quants) through the pool's AVX2 quantizer, bit-identical to
         // ggml's, which is the scalar reference on x86 (~8.6 us here, on the critical path)
         auto quantize_x = [&](ggml_type vt, std::vector<uint8_t> & dst) {
-            if (vt != GGML_TYPE_Q8_K || !moe_quantize_row_q8_K(xbuf.data(), dst.data(), n_embd)) {
-                ggml_get_type_traits_cpu(vt)->from_float(xbuf.data(), dst.data(), n_embd);
+            dst.resize(ggml_row_size(vt, n_embd));
+            if (vt != GGML_TYPE_Q8_K || !moe_quantize_row_q8_K(x, dst.data(), n_embd)) {
+                ggml_get_type_traits_cpu(vt)->from_float(x, dst.data(), n_embd);
             }
         };
-        quantize_x(vt_gate, xq_gate);
+        quantize_x(vt_gate, xqg);
         if (vt_up == vt_gate) {
-            memcpy(xq_up.data(), xq_gate.data(), xq_gate.size());
+            job.xq_up = xqg.data();
         } else {
-            quantize_x(vt_up, xq_up);
+            quantize_x(vt_up, xqu);
+            job.xq_up = xqu.data();
         }
 
-        const uint64_t tp2 = hprof ? moe_now_ns() : 0;
-        job.n_miss    = n_miss;
         job.n_embd    = n_embd;
         job.n_ff      = n_ff;
         job.blk       = (int) ggml_blck_size(vt_down);
         job.blk_bytes = ggml_type_size(vt_down);
         job.hq_row    = ggml_row_size(vt_down, n_ff);
-        hq.resize(job.hq_row*n_miss);
-        ybuf.resize((size_t) n_miss*n_embd);
-        job.ybuf      = ybuf.data();
+        hqv.resize(job.hq_row*n_miss);
+        yv.resize((size_t) n_miss*n_embd);
+        hfv.resize((size_t) n_miss*n_ff);
+        job.ybuf      = yv.data();
+        job.hf        = hfv.data();
         job.gate_row  = l.agate->nb[1];
         job.up_row    = l.aup->nb[1];
         job.down_row  = l.adown->nb[1];
-        job.xq_gate   = xq_gate.data();
+        job.xq_gate   = xqg.data();
         // the pool copies these per thread; differing sizes would need two lengths, so fall back to shared reads
-        job.xq_bytes  = xq_gate.size() == xq_up.size() ? xq_gate.size() : SIZE_MAX;
-        job.xq_up     = xq_up.data();
-        job.hq        = hq.data();
+        job.xq_bytes  = (job.xq_up == job.xq_gate || xqg.size() == xqu.size()) ? xqg.size() : SIZE_MAX;
+        job.hq        = hqv.data();
         job.out       = out;
         job.vd_gate   = tr_gate->vec_dot;
         job.vd_up     = tr_up->vec_dot;
         job.vd_down   = tr_down->vec_dot;
         job.q_h       = ggml_get_type_traits_cpu(vt_down)->from_float;
         job.f32       = cpu_f32;
-        // balanced-rows modes unless the job outgrows their per-thread buffers (GGML_MOE_CPU_MODE overrides)
+        // balanced-rows mode unless the job outgrows its per-thread buffers (GGML_MOE_CPU_MODE overrides)
         job.mode      = (n_miss <= moe_cpu_job::max_miss_local && job.hq_row <= 4352) ? pool_mode : 0;
-        hfbuf.resize((size_t) n_miss*n_ff);
-        job.hf        = hfbuf.data();
         if (cpu_f32) {
-            job.x       = xbuf.data();
+            job.x       = x;
             job.tf_gate = ggml_get_type_traits(l.agate->type)->to_float;
             job.tf_up   = ggml_get_type_traits(l.aup->type)->to_float;
             job.tf_down = ggml_get_type_traits(l.adown->type)->to_float;
         }
+        return n_miss;
+    }
 
+    // slot-map callback, after plan(): build the job for this token's misses and start it
+    void post_cpu_job(layer & l, int32_t il) {
+        const group & g = groups[l.ig];
+        ast.steps++;
+        l.out_ready = true;
+        const int n_miss = build_job(job, l, ids.data(), ids.size(), wbuf.data(), xbuf.data(), g.slru.slot_map[il],
+                                     g.slru.dummy_base, (float *) l.cpu_out->data, xq_gate, xq_up, hq, hfbuf, ybuf);
+        if (n_miss == 0) {
+            l.job_live = false;
+            return;
+        }
         job_t_post = moe_now_ns();
-        if (hprof) { hp.p_loop += tp1 - tp0; hp.p_quant += tp2 - tp1; hp.p_rest += job_t_post - tp2; hp.n_p++; }
         pool->post(&job);
         l.job_live = true;
         ast.jobs++;
         ast.misses += n_miss;
     }
 
+    // ---- GPU-autonomous decode (GGML_MOE_CPU_AUTONOMOUS, default on where stream memory ops work) ----
+    // The graph thread never waits on the device inside a token. The slot-map callback (A) queues on the
+    // device stream copies of this layer's router ids, FFN input and router weights into PINNED per-layer
+    // buffers followed by a flag write, posts a deferred job, uploads the slot map and returns; pool
+    // thread 0 waits for the flag, builds the job (setup_task) and the pool computes the misses. The
+    // result callback (B) queues a device-side wait on the pool's done flag and the upload, and returns.
+    // So the host runs ahead and the device never idles on a host round trip -- it only waits for the
+    // CPU result itself.
+    //
+    // Cache planning needs the ids on the host, so it moves ONE TOKEN LATER: callback A of layer L at
+    // token t+1 plans with the ids of (t, L) (admissions, recency, stats) before building this step's
+    // map. The map the device reads and the one the pool tests are the SAME snapshot (au_layer::view:
+    // resident slot, else a zero-filled dummy), so every selected expert is computed exactly once.
+    typedef bool (*stream_wait_t) (ggml_backend_t, const void *, uint32_t);
+    typedef bool (*stream_write_t)(ggml_backend_t, void *, uint32_t);
+    bool           auton   = false;
+    stream_wait_t  s_wait  = nullptr;
+    stream_write_t s_write = nullptr;
+    struct au_layer {
+        float    * x        = nullptr;  // [n_embd]   pinned, written by the device
+        float    * w        = nullptr;  // [n_expert_used]
+        int32_t  * ids      = nullptr;  // [n_expert_used]
+        int32_t  * view     = nullptr;  // [n_expert] the slot map of this step (device and pool)
+        uint32_t * flag_in  = nullptr;  // device -> pool: inputs landed (seq)
+        uint32_t * flag_out = nullptr;  // pool -> device: result written (seq)
+        uint64_t   task     = 0;        // pool job number of the last step
+        uint32_t   seq      = 0;
+        bool       pending  = false;    // ids holds a step not yet planned
+    };
+    std::vector<au_layer> au;
+    ggml_tensor * au_buf = nullptr;
+    size_t        au_stride = 0;
+    uint32_t      au_seq = 0;
+    std::atomic<size_t> au_jobs { 0 }, au_misses { 0 }, au_fallback { 0 };
+    uint64_t au_fill_ns = 0;
+    size_t   au_fill_n  = 0;
+
+    static void setup_task_cb(void * ctx, moe_cpu_task & t) {
+        static_cast<impl *>(ctx)->setup_task(t);
+    }
+
+    // pool thread 0, once the device has written this step's inputs
+    void setup_task(moe_cpu_task & t) {
+        const au_layer & a = au[t.il];
+        const layer & l = layers[t.il];
+        const group & g = groups[l.ig];
+        t.job = &t.own;
+        const int n_miss = build_job(t.own, l, a.ids, (size_t) n_expert_used, a.w, a.x, a.view, g.slru.dummy_base,
+                                     (float *) l.cpu_out->data, t.xq, t.xq2, t.hq, t.hf, t.ybuf);
+        if (n_miss > 0) {
+            au_jobs.fetch_add(1, std::memory_order_relaxed);
+            au_misses.fetch_add(n_miss, std::memory_order_relaxed);
+        }
+    }
+
+    // queue the expert uploads of an admission plan on the device stream
+    size_t upload_fills(ggml_backend_t backend, const layer & l, const group & g) {
+        size_t bytes = 0;
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w    = l.experts[ip];
+            ggml_tensor       * bank = g.banks[ip];
+            const size_t expert_size = w->nb[2];
+            for (size_t i = 0; i < fills.size();) {
+                size_t n = 1;
+                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                bytes += n*expert_size;
+                i += n;
+            }
+        }
+        return bytes;
+    }
+
+    // callback A of an async single-token step in autonomous mode
+    bool copy_auton(ggml_backend_t backend, layer & l, int32_t il, group & g, const ggml_tensor * sel, const ggml_tensor * src, ggml_tensor * dst) {
+        au_layer & a = au[il];
+        const int32_t n_expert = g.slru.n_expert;
+        GGML_ASSERT(ggml_nbytes(src) == (size_t) n_expert*sizeof(int32_t));
+
+        // the previous step of this layer is complete (its ids are read below, its buffers reused)
+        if (a.task != 0) {
+            pool->wait(a.task);
+        }
+
+        // plan the PREVIOUS token's step of this layer
+        fills.clear();
+        if (a.pending) {
+            size_t n_hit = 0;
+            if (stats_every > 0 && ++n_planned % stats_every == 0) {
+                log_stats();
+            }
+            if (!g.slru.plan(il, a.ids, (size_t) n_expert_used, fills, n_hit)) {
+                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+            }
+            stats_small.hits   += n_hit;
+            stats_small.misses += fills.size();
+            a.pending = false;
+        }
+
+        // the map of this step, shared by the device and the pool: never touched again until the
+        // pool is done with this step
+        const int32_t * slots = g.slru.slot_map[il];
+        const int32_t   db    = g.slru.dummy_base;
+        const int32_t   nd    = std::max(g.slru.n_dummy, 1);
+        for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t s = slots[e];
+            a.view[e] = (s >= 0 && s < db) ? s : db + e % nd;
+        }
+
+        // this step's inputs to pinned memory, then the flag the pool waits for
+        const uint32_t seq = ++au_seq == 0 ? ++au_seq : au_seq;
+        ggml_backend_tensor_get_async(backend, sel,  a.ids, 0, ggml_nbytes(sel));
+        ggml_backend_tensor_get_async(backend, l.ax, a.x,   0, ggml_nbytes(l.ax));
+        ggml_backend_tensor_get_async(backend, l.aw, a.w,   0, ggml_nbytes(l.aw));
+        if (!s_write(backend, a.flag_in, seq)) {
+            ggml_backend_synchronize(backend);
+            __atomic_store_n(a.flag_in, seq, __ATOMIC_RELEASE);
+            au_fallback.fetch_add(1, std::memory_order_relaxed);
+        }
+        a.seq  = seq;
+        a.task = pool->post_deferred(a.flag_in, a.flag_out, seq, &setup_task_cb, this, il);
+
+        // admissions after the flag, so the pool starts first (an upload from pageable memory blocks)
+        if (!fills.empty()) {
+            const uint64_t t0 = moe_now_ns();
+            stats_small.bytes += upload_fills(backend, l, g);
+            au_fill_ns += moe_now_ns() - t0;
+            au_fill_n++;
+        }
+
+        ggml_backend_tensor_set_async(backend, dst, a.view, 0, ggml_nbytes(src));
+
+        a.pending   = true;
+        l.out_ready = true;
+        ast.steps++;
+        return true;
+    }
     uint64_t job_t_post = 0;
 
     // the job posted last is finished: wait for it if needed, take its stats, mark every layer free
@@ -1215,6 +1414,17 @@ struct llama_moe_cache::impl {
     // result callback: wait for the pool and upload cpu_out
     bool copy_cpu_out(ggml_backend_t backend, int32_t il, const ggml_tensor * src, ggml_tensor * dst) {
         layer & l = layers[il];
+        if (auton && l.out_ready && au[il].task != 0 && !l.job_live) {
+            // autonomous: the device waits for the pool's flag; the host goes on
+            au_layer & a = au[il];
+            l.out_ready = false;
+            if (!s_wait(backend, a.flag_out, a.seq)) {
+                pool->wait(a.task);
+                au_fallback.fetch_add(1, std::memory_order_relaxed);
+            }
+            ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+            return true;
+        }
         const uint64_t tB0 = hprof ? moe_now_ns() : 0;
         if (hprof && hp.last_il == il && hp.tA2 != 0) { hp.ab += tB0 - hp.tA2; }
         uint64_t tB1 = tB0;
@@ -1361,15 +1571,26 @@ struct llama_moe_cache::impl {
         }
         GGML_ASSERT(ggml_is_contiguous(sel));
 
-        ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
-
         // async CPU-miss step: a single-token graph whose build registered this layer's FFN input
         // and router weights, and whose split (this one) really consumes them -- the pointer check
         // guards against a registration left over from a graph that has since been rebuilt
         const bool async_step = pool && l.cpu_out != nullptr && l.ax != nullptr &&
-            (int64_t) ids.size() == n_expert_used &&
+            ggml_nelements(sel) == n_expert_used &&
             graph_reads(graph, l.ax, l.ax_base) && graph_reads(graph, l.aw, l.aw);
+        if (async_step && auton) {
+            // before anything reads device data into pageable memory: that would block on the stream
+            return copy_auton(backend, l, il, g, sel, src, dst);
+        }
+
+        ids.resize(ggml_nelements(sel));
+        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+
+        if (auton) {
+            // a step the autonomous path does not take (several tokens, ...): the queue must be idle,
+            // and a deferred plan of this layer is dropped (only its recency/stat update is lost)
+            pool->wait();
+            au[il].pending = false;
+        }
         if (async_step) {
             if (std::any_of(layers.begin(), layers.end(), [](const layer & o) { return o.job_live; })) {
                 consume_job(); // never expected: the result callback of the previous layer consumed it
@@ -1482,7 +1703,17 @@ struct llama_moe_cache::impl {
                     hp.p_loop/1e3/hp.n_p, hp.p_quant/1e3/hp.n_p, hp.p_rest/1e3/hp.n_p);
             }
         }
-        if (ast.steps > 0) {
+        if (auton && ast.steps > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: autonomous decode: %zu steps, %zu jobs, %.2f misses/job, %zu host-side fallbacks, %zu admission uploads taking %.1f us each on the graph thread\n",
+                ast.steps, au_jobs.load(), au_jobs.load() ? (double) au_misses.load()/au_jobs.load() : 0.0, au_fallback.load(),
+                au_fill_n, au_fill_n ? au_fill_ns/1e3/au_fill_n : 0.0);
+            if (pool && pool->d_n.load() > 0) {
+                const double n = (double) pool->d_n.load();
+                LLAMA_LOG_INFO("llama_moe_cache: autonomous decode, per job with misses: inputs seen -> set up %.1f us, -> result %.1f us\n",
+                    pool->d_setup_ns.load()/1e3/n, pool->d_job_ns.load()/1e3/n);
+            }
+        }
+        if (ast.steps > 0 && (!auton || ast.jobs > 0)) {
             LLAMA_LOG_INFO("llama_moe_cache: async CPU pass: %zu steps, %zu jobs, %.2f misses/job, job %.1f us avg, result waited %zu times for %.1f us avg (%.1f us/step)\n",
                 ast.steps, ast.jobs, ast.jobs ? (double) ast.misses/ast.jobs : 0.0,
                 ast.jobs ? ast.job_ns/1e3/ast.jobs : 0.0, ast.waited, ast.waited ? ast.wait_ns/1e3/ast.waited : 0.0,

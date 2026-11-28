@@ -6373,8 +6373,85 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// Stream memory ops on a 32-bit word of PINNED host memory (a CUDA host buffer), for host threads
+// that work alongside a device stream without the stream's own thread blocking:
+//   ggml_backend_cuda_stream_wait_u32:  later work on the stream waits until *host_ptr >= value
+//                                       (cyclic comparison, so a wrapping sequence number works)
+//   ggml_backend_cuda_stream_write_u32: *host_ptr = value once all earlier work on the stream is done
+// Both return false if stream memory ops are unavailable; the caller must then synchronize instead.
+// Obtained through ggml_backend_reg_get_proc_address.
+#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+static std::atomic<int> ggml_cuda_stream_memops_ok { -1 }; // -1 unknown, 0 no, 1 yes
+
+static bool ggml_cuda_host_dptr(const void * host_ptr, CUdeviceptr & dptr) {
+    void * p = nullptr;
+    if (cudaHostGetDevicePointer(&p, const_cast<void *>(host_ptr), 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: not device-mapped pinned memory, stream memory ops disabled\n", __func__);
+        ggml_cuda_stream_memops_ok.store(0);
+        return false;
+    }
+    dptr = (CUdeviceptr) p;
+    return true;
+}
+
+static bool ggml_cuda_memop_result(CUresult res, const char * what) {
+    if (res != CUDA_SUCCESS) {
+        const char * msg = nullptr;
+        cuGetErrorString(res, &msg);
+        GGML_LOG_WARN("%s failed (%s), stream memory ops disabled\n", what, msg ? msg : "?");
+        ggml_cuda_stream_memops_ok.store(0);
+        return false;
+    }
+    ggml_cuda_stream_memops_ok.store(1, std::memory_order_relaxed);
+    return true;
+}
+#endif
+
+static bool ggml_backend_cuda_stream_wait_u32(ggml_backend_t backend, const void * host_ptr, uint32_t value) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_stream_memops_ok.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUdeviceptr dptr;
+    if (!ggml_cuda_host_dptr(host_ptr, dptr)) {
+        return false;
+    }
+    return ggml_cuda_memop_result(cuStreamWaitValue32((CUstream) cuda_ctx->stream(), dptr, value, CU_STREAM_WAIT_VALUE_GEQ), "cuStreamWaitValue32");
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(host_ptr); GGML_UNUSED(value);
+    return false;
+#endif
+}
+
+static bool ggml_backend_cuda_stream_write_u32(ggml_backend_t backend, void * host_ptr, uint32_t value) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_CUDA_NO_VMM) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_stream_memops_ok.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUdeviceptr dptr;
+    if (!ggml_cuda_host_dptr(host_ptr, dptr)) {
+        return false;
+    }
+    return ggml_cuda_memop_result(cuStreamWriteValue32((CUstream) cuda_ctx->stream(), dptr, value, CU_STREAM_WRITE_VALUE_DEFAULT), "cuStreamWriteValue32");
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(host_ptr); GGML_UNUSED(value);
+    return false;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_stream_wait_u32") == 0) {
+        return (void *)ggml_backend_cuda_stream_wait_u32;
+    }
+    if (strcmp(name, "ggml_backend_cuda_stream_write_u32") == 0) {
+        return (void *)ggml_backend_cuda_stream_write_u32;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
