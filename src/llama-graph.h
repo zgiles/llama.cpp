@@ -1120,9 +1120,15 @@ struct llm_graph_context {
               ggml_tensor * ids,
               ggml_tensor * w_s      = nullptr,
               ggml_tensor * slots    = nullptr,
-              // CPU-miss mode: true expert id per miss, -1 elsewhere. Adds a CPU-side mul_mat_id
-              // over the host weight whose result is summed with the device pass. See the .cpp.
-              ggml_tensor * miss_ids = nullptr) const;
+              // CPU-miss mode: the pre-built CPU-side term to sum with the device pass, from
+              // build_expert_cpu_term. Pre-built so the caller controls graph order. See the .cpp.
+              ggml_tensor * cpu_term = nullptr) const;
+
+    // the CPU half of a CPU-miss expert matmul; emit these adjacent to coalesce scheduler splits
+    ggml_tensor * build_expert_cpu_term(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * miss_ids) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range

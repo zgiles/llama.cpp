@@ -1644,13 +1644,35 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+// The CPU half of a CPU-miss expert matmul: one mul_mat_id over the host weights driven by the miss
+// map (true expert id for a miss, -1 elsewhere; ggml's CPU mul_mat_id zeroes a -1 row, ggml-cpu.c
+// i02 == -1). Pinned to the CPU: the host weight is unreachable from the GPU, and the point is to
+// spend DRAM bandwidth instead of the PCIe link.
+//
+// Kept separate from build_lora_mm_id so a caller can emit several back to back: adjacent CPU nodes
+// coalesce into ONE scheduler split, whereas interleaving them with the device matmuls costs a
+// split pair each.
+ggml_tensor * llm_graph_context::build_expert_cpu_term(
+          ggml_tensor * w,
+          ggml_tensor * cur,
+          ggml_tensor * miss_ids) const {
+    static const bool no_cpu_pass = getenv("GGML_MOE_CACHE_NO_CPU_PASS") != nullptr;
+    if (miss_ids == nullptr || no_cpu_pass) {
+        return nullptr;
+    }
+    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    ggml_tensor * res    = ggml_mul_mat_id(ctx0, w, cur_mm, miss_ids);
+    ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
+    return res;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * w_s,
           ggml_tensor * slots,
-          ggml_tensor * miss_ids) const {
+          ggml_tensor * cpu_term) const {
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
@@ -1658,24 +1680,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
         ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
 
-    // CPU-miss mode: `slots` points every non-resident expert at the zero-filled null slot, so the
-    // line above contributes exactly 0 for a miss. Add a second mul_mat_id over the ORIGINAL host
-    // weight, driven by the miss map, which holds the true expert id for a miss and -1 everywhere
-    // else -- and ggml's CPU mul_mat_id already zeroes the row of a -1 id (ggml-cpu.c, i02 == -1).
-    // So for every (token, slot) exactly one of the two terms is non-zero and the sum is EXACT,
-    // not an approximation. Summing here rather than once at the end of the expert FFN is
-    // algebraically identical and avoids duplicating the swiglu/clamp/norm/amax chain, because the
-    // activation of a row only ever depends on that row.
-    // GGML_MOE_CACHE_NO_CPU_PASS=1 keeps the null-slot device pass but drops the CPU term. Output is
-    // then WRONG by construction (the missed experts contribute nothing), so this is a bisect switch
-    // only: it separates "the device reads the null slot safely" from "the CPU pass is well formed".
-    static const bool no_cpu_pass = getenv("GGML_MOE_CACHE_NO_CPU_PASS") != nullptr;
-    if (miss_ids != nullptr && !no_cpu_pass) {
-        ggml_tensor * res_cpu = ggml_mul_mat_id(ctx0, w, cur_mm, miss_ids);
-        // pin it: the host weight cannot be read by the GPU, and the whole point is to spend the
-        // CPU's DRAM bandwidth instead of the PCIe link
-        ggml_backend_sched_set_tensor_backend(sched, res_cpu, backend_cpu);
-        res = ggml_add(ctx0, res, res_cpu);
+    // CPU-miss mode: `slots` points every non-resident expert at its own zero-filled dummy slot, so
+    // the line above contributes exactly 0 for a miss. `cpu_term` is the matching CPU-side
+    // mul_mat_id over the ORIGINAL host weights (see build_expert_cpu_term), which is 0 on a hit.
+    // For every (token, slot) exactly one of the two is non-zero, so the sum is EXACT.
+    //
+    // Added HERE, before w_s and the LoRA deltas, because those must apply to the sum. That is also
+    // why the caller passes a PRE-BUILT term rather than a miss map: it lets the caller emit the CPU
+    // matmuls adjacent so the scheduler cuts one split instead of two. Split count is the dominant
+    // cost of this path -- MEASURED ~0.11 ms per split, and 288 extra splits turned what should have
+    // been a bandwidth win into a 2.6x regression (44.05 -> 17.03 t/s).
+    if (cpu_term != nullptr) {
+        res = ggml_add(ctx0, res, cpu_term);
     }
 
     if (prec_policy) {
@@ -2391,7 +2407,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, sel_mm, up_exps_s, slots, miss_ids); // [n_ff*2, n_expert_used, n_tokens]
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, sel_mm, up_exps_s, slots, build_expert_cpu_term(gate_up_exps, cur, miss_ids)); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
 
         if (up_exps_s) {
@@ -2410,7 +2426,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, sel_mm, up_exps_s, slots, miss_ids); // [n_ff, n_expert_used, n_tokens]
+        // Emit both CPU terms FIRST and adjacent: `up` and `gate` are independent, so the scheduler
+        // coalesces them into a single CPU split instead of one per matmul. Worth 96 of the 288
+        // extra splits this path costs, at a measured ~0.11 ms each.
+        ggml_tensor * up_cpu_term   = build_expert_cpu_term(up_exps, cur, miss_ids);
+        ggml_tensor * gate_cpu_term = gate_exps ? build_expert_cpu_term(gate_exps, cur, miss_ids) : nullptr;
+
+        up = build_lora_mm_id(up_exps, cur, sel_mm, up_exps_s, slots, up_cpu_term); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2423,7 +2445,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, sel_mm, gate_exps_s, slots, miss_ids); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, sel_mm, gate_exps_s, slots, gate_cpu_term); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2536,7 +2558,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        experts = build_lora_mm_id(down_exps, cur, sel_mm, down_exps_s, slots, miss_ids); // [n_embd, n_expert_used, n_tokens]
+        experts = build_lora_mm_id(down_exps, cur, sel_mm, down_exps_s, slots, build_expert_cpu_term(down_exps, cur, miss_ids)); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
 
