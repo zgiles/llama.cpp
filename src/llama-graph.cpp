@@ -2670,6 +2670,15 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // into the graph with nothing reading it is a dangling node whose output galloc need not keep
     // alive, which is its own source of an illegal access and would confound the bisect.
     static const bool no_cpu_pass = getenv("GGML_MOE_CACHE_NO_CPU_PASS") != nullptr;
+    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+    cb(slots, "ffn_moe_slots", il);
+    // The lookup MUST be expanded before the miss-map gather. The miss map is a device tensor, so
+    // reading it does not start a split: expanded first, the gather landed in the router's split,
+    // which runs BEFORE the slot map's copy callback plans this step and uploads the new miss map --
+    // so every CPU term used the PREVIOUS token's misses (computing last step's misses twice and this
+    // step's not at all). MEASURED 2026-11-28 with llama-perplexity -ub 1 against cache-only: mean
+    // KLD 0.43, same-top-token 81%, PPL +20%, vs 0.028 for a whole-CPU run of stock llama.cpp.
+    ggml_build_forward_expand(gf, slots);
     if (ggml_tensor * miss_map = no_cpu_pass ? nullptr : moe_cache->get_miss_map(il, selected_experts->ne[1], selected_experts->ne[0])) {
         ggml_tensor * miss_ids = ggml_get_rows(ctx0, miss_map, ids);
         ggml_backend_sched_set_tensor_backend(sched, miss_ids, moe_cache->backend(il));
@@ -2677,11 +2686,8 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         ggml_build_forward_expand(gf, miss_ids);
         *miss_ids_out = ggml_reshape_2d(ctx0, miss_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
-    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
-    cb(slots, "ffn_moe_slots", il);
-
-    // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
-    ggml_build_forward_expand(gf, slots);
+    // (the lookup was added above, before the miss-map gather; it must also come before the
+    // transform of a Hadamard-folded expert, which reads host weights and would start its split first)
 
     return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]
 }
