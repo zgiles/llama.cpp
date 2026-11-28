@@ -1242,7 +1242,8 @@ struct llm_graph_context {
              ggml_tensor * down_exps,
              ggml_tensor * gate_up_exps,
                      int   il,
-                 ggml_tensor ** miss_ids_out) const;
+                 ggml_tensor ** miss_ids_out,
+                        bool    want_miss_ids = true) const;
 
     //
     // inputs

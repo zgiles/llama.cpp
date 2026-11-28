@@ -2388,9 +2388,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    // Async CPU-miss mode (see llama-moe-cache.h): for a single-token step the WHOLE FFN of the
+    // missed experts runs on the moe cache's CPU pool, overlapped with the device pass over the
+    // resident experts, and its router-weighted sum is added to moe_out at the end. Only for the
+    // plain gated-SiLU expert FFN the pool implements; anything else keeps the per-matmul CPU terms.
+    ggml_tensor * cpu_out = nullptr;
+    if (moe_cache != nullptr && moe_cache->cpu_async() && n_tokens == 1 &&
+            type_op == LLM_FFN_SILU && up_exps && gate_exps && down_exps && !gate_up_exps &&
+            !up_exps_b && !gate_exps_b && !down_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s &&
+            !post_exp_norm && !weight_before_ffn && !moe_par && (loras == nullptr || loras->empty()) &&
+            !(il >= 0 && hparams.swiglu_clamp_exp[il] > 1e-6f) &&
+            !(arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_LAGUNA) &&
+            (hdmd == nullptr || (hdmd->rot.find(up_exps) == hdmd->rot.end() && hdmd->rot.find(gate_exps) == hdmd->rot.end() &&
+                                 hdmd->rot.find(down_exps) == hdmd->rot.end())) &&
+            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights)) {
+        cpu_out = moe_cache->get_cpu_out(il, n_tokens);
+    }
+
     // the experts of host-resident layers may be read from the MoE cache
     ggml_tensor * miss_ids = nullptr;
-    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il, &miss_ids);
+    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il, &miss_ids,
+                                                /* want_miss_ids */ cpu_out == nullptr);
+    if (slots == nullptr) {
+        cpu_out = nullptr;
+    }
+    if (cpu_out != nullptr) {
+        // the slot map's copy callback reads these back; both are computed before the lookup split
+        moe_cache->arm_cpu_async(il, cur, weights, up_exps, gate_exps, down_exps);
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2619,6 +2644,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         moe_out = ggml_cont(ctx0, moe_out);
     }
 
+    if (cpu_out != nullptr) {
+        // a host "weight", so the scheduler starts a split here and its copy callback waits for the
+        // CPU pool, then uploads the misses' weighted sum; everything before this ran on the device
+        // concurrently with the pool
+        moe_out = ggml_add(ctx0, moe_out, cpu_out);
+        ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_cache->backend(il));
+        cb(moe_out, "ffn_moe_out_cpu", il);
+    }
+
     if (moe_par) {
         // combine each rank's partial moe_out into the full output
         moe_out = ggml_map_custom1_inplace(ctx0, moe_out, llama_tp_allreduce_op, 1, nullptr);
@@ -2635,7 +2669,8 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
          ggml_tensor * down_exps,
          ggml_tensor * gate_up_exps,
                  int   il,
-                 ggml_tensor ** miss_ids_out) const {
+                 ggml_tensor ** miss_ids_out,
+                        bool    want_miss_ids) const {
     *miss_ids_out = nullptr;
     if (moe_cache == nullptr) {
         return nullptr;
@@ -2679,7 +2714,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // step's not at all). MEASURED 2026-11-28 with llama-perplexity -ub 1 against cache-only: mean
     // KLD 0.43, same-top-token 81%, PPL +20%, vs 0.028 for a whole-CPU run of stock llama.cpp.
     ggml_build_forward_expand(gf, slots);
-    if (ggml_tensor * miss_map = no_cpu_pass ? nullptr : moe_cache->get_miss_map(il, selected_experts->ne[1], selected_experts->ne[0])) {
+    if (ggml_tensor * miss_map = (no_cpu_pass || !want_miss_ids) ? nullptr : moe_cache->get_miss_map(il, selected_experts->ne[1], selected_experts->ne[0])) {
         ggml_tensor * miss_ids = ggml_get_rows(ctx0, miss_map, ids);
         ggml_backend_sched_set_tensor_backend(sched, miss_ids, moe_cache->backend(il));
         cb(miss_ids, "ffn_moe_miss_ids", il);

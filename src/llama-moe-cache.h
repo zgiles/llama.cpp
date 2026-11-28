@@ -33,6 +33,25 @@ public:
     // true when a cache miss is computed on the CPU from host memory instead of uploaded over PCIe
     bool cpu_miss() const;
 
+    // Async CPU-miss mode (GGML_MOE_CACHE_CPU_ASYNC=1, implies CPU-miss mode), single-token steps only.
+    // Instead of a CPU mul_mat_id per expert matmul (2-3 GPU<->CPU round trips per layer), the slot
+    // map's copy callback reads back the FFN input and the router weights together with the ids it
+    // already syncs on, and hands the WHOLE missed-expert FFN (gate, up, swiglu, down, router weight,
+    // sum) to a pool of spinning threads. It then returns at once, so the GPU computes the resident
+    // experts while the CPU computes the misses. The result comes back through a second host weight
+    // per layer, [n_embd, 1], whose copy callback waits for the job and uploads it; the graph adds it
+    // to moe_out. A miss still reads its zero-filled dummy slot on the device, so the sum is exact.
+    bool cpu_async() const;
+
+    // the host [n_embd, 1] F32 result of the async CPU pass for layer il, nullptr if unavailable
+    ggml_tensor * get_cpu_out(int32_t il, int64_t n_tokens) const;
+
+    // graph build: register the device tensors the async CPU pass reads for layer il -- x is the
+    // F32 FFN input [n_embd, 1], weights the final router weights [1, n_expert_used, 1]. up, gate
+    // and down are the HOST expert tensors.
+    void arm_cpu_async(int32_t il, ggml_tensor * x, ggml_tensor * weights,
+                       const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down) const;
+
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
