@@ -662,6 +662,7 @@ struct llama_moe_cache::impl {
     bool                 cpu_f32 = false;
     std::vector<uint8_t> xq_gate, xq_up, hq;
     int      pool_threads = 16;
+    int      pool_mode    = 2;
     uint64_t pool_spin_ns = 3000000;
     std::vector<int> pool_cpus;
     bool     main_pinned    = false;
@@ -674,6 +675,14 @@ struct llama_moe_cache::impl {
         size_t   timed = 0;
         size_t   unready = 0;   // results requested with no job planned (a bug, see copy_cpu_out)
     } ast;
+    // GGML_MOE_CACHE_HOST_PROFILE=1: where the host time of an async step goes, per layer
+    bool hprof = false;
+    struct host_prof {
+        uint64_t tA0 = 0, tA2 = 0, tB2 = 0; int last_il = -1;
+        uint64_t p_loop = 0, p_quant = 0, p_rest = 0; size_t n_p = 0;
+        uint64_t a_sync = 0, a_plan = 0, a_up = 0, a_post = 0, a_tail = 0, ab = 0, b_wait = 0, b_up = 0, ba = 0, tok = 0;
+        size_t   n_a = 0, n_b = 0, n_ba = 0, n_tok = 0, n_fill_layers = 0;
+    } hp;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -704,6 +713,12 @@ struct llama_moe_cache::impl {
             pool_spin_ns = strtoull(env, nullptr, 10)*1000ull;
         }
         pool_cpus = moe_parse_cpu_list(getenv("GGML_MOE_CPU_CPUS"));
+        if (const char * env = getenv("GGML_MOE_CPU_MODE")) {
+            pool_mode = atoi(env) == 0 ? 0 : 2;
+        }
+        if (const char * env = getenv("GGML_MOE_CACHE_HOST_PROFILE")) {
+            hprof = atoi(env) != 0;
+        }
         if (const char * env = getenv("GGML_MOE_CPU_F32")) {
             cpu_f32 = atoi(env) != 0;
         }
@@ -1071,6 +1086,7 @@ struct llama_moe_cache::impl {
 
     // slot-map callback, after plan(): build the job for this token's misses and start it
     void post_cpu_job(layer & l, int32_t il) {
+        const uint64_t tp0 = hprof ? moe_now_ns() : 0;
         const group & g = groups[l.ig];
         const int32_t * slots = g.slru.slot_map[il];
         float * out = (float *) l.cpu_out->data;
@@ -1099,6 +1115,7 @@ struct llama_moe_cache::impl {
             return;
         }
 
+        const uint64_t tp1 = hprof ? moe_now_ns() : 0;
         const auto * tr_gate = ggml_get_type_traits_cpu(l.agate->type);
         const auto * tr_up   = ggml_get_type_traits_cpu(l.aup->type);
         const auto * tr_down = ggml_get_type_traits_cpu(l.adown->type);
@@ -1109,13 +1126,21 @@ struct llama_moe_cache::impl {
 
         xq_gate.resize(ggml_row_size(vt_gate, n_embd));
         xq_up.resize(ggml_row_size(vt_up, n_embd));
-        ggml_get_type_traits_cpu(vt_gate)->from_float(xbuf.data(), xq_gate.data(), n_embd);
+        // Q8_K (the vec_dot type of the K-quants) through the pool's AVX2 quantizer, bit-identical to
+        // ggml's, which is the scalar reference on x86 (~8.6 us here, on the critical path)
+        auto quantize_x = [&](ggml_type vt, std::vector<uint8_t> & dst) {
+            if (vt != GGML_TYPE_Q8_K || !moe_quantize_row_q8_K(xbuf.data(), dst.data(), n_embd)) {
+                ggml_get_type_traits_cpu(vt)->from_float(xbuf.data(), dst.data(), n_embd);
+            }
+        };
+        quantize_x(vt_gate, xq_gate);
         if (vt_up == vt_gate) {
             memcpy(xq_up.data(), xq_gate.data(), xq_gate.size());
         } else {
-            ggml_get_type_traits_cpu(vt_up)->from_float(xbuf.data(), xq_up.data(), n_embd);
+            quantize_x(vt_up, xq_up);
         }
 
+        const uint64_t tp2 = hprof ? moe_now_ns() : 0;
         job.n_miss    = n_miss;
         job.n_embd    = n_embd;
         job.n_ff      = n_ff;
@@ -1139,16 +1164,19 @@ struct llama_moe_cache::impl {
         job.vd_down   = tr_down->vec_dot;
         job.q_h       = ggml_get_type_traits_cpu(vt_down)->from_float;
         job.f32       = cpu_f32;
+        // balanced-rows modes unless the job outgrows their per-thread buffers (GGML_MOE_CPU_MODE overrides)
+        job.mode      = (n_miss <= moe_cpu_job::max_miss_local && job.hq_row <= 4352) ? pool_mode : 0;
+        hfbuf.resize((size_t) n_miss*n_ff);
+        job.hf        = hfbuf.data();
         if (cpu_f32) {
-            hfbuf.resize((size_t) n_miss*n_ff);
             job.x       = xbuf.data();
-            job.hf      = hfbuf.data();
             job.tf_gate = ggml_get_type_traits(l.agate->type)->to_float;
             job.tf_up   = ggml_get_type_traits(l.aup->type)->to_float;
             job.tf_down = ggml_get_type_traits(l.adown->type)->to_float;
         }
 
         job_t_post = moe_now_ns();
+        if (hprof) { hp.p_loop += tp1 - tp0; hp.p_quant += tp2 - tp1; hp.p_rest += job_t_post - tp2; hp.n_p++; }
         pool->post(&job);
         l.job_live = true;
         ast.jobs++;
@@ -1157,9 +1185,39 @@ struct llama_moe_cache::impl {
 
     uint64_t job_t_post = 0;
 
+    // the job posted last is finished: wait for it if needed, take its stats, mark every layer free
+    void consume_job() {
+        if (!pool->done()) {
+            const uint64_t t0 = moe_now_ns();
+            pool->wait();
+            ast.wait_ns += moe_now_ns() - t0;
+            ast.waited++;
+        }
+        // the last worker stores t_done just AFTER its finished increment, so done() can be seen first
+        uint64_t td;
+        while ((td = pool->t_done.load(std::memory_order_acquire)) < job_t_post) {
+            MOE_CPU_PAUSE();
+        }
+        ast.job_ns += td - job_t_post;
+        const uint64_t ts = pool->t_start.load(), tl = pool->t_last_start.load(), tb = pool->t_bar.load();
+        if (ts >= job_t_post && tl >= ts && tb >= tl && td >= tb) {
+            ast.start_ns      += ts - job_t_post;
+            ast.last_start_ns += tl - job_t_post;
+            ast.p1_ns         += tb - ts;
+            ast.p2_ns         += td - tb;
+            ast.timed++;
+        }
+        for (layer & o : layers) {
+            o.job_live = false;
+        }
+    }
+
     // result callback: wait for the pool and upload cpu_out
     bool copy_cpu_out(ggml_backend_t backend, int32_t il, const ggml_tensor * src, ggml_tensor * dst) {
         layer & l = layers[il];
+        const uint64_t tB0 = hprof ? moe_now_ns() : 0;
+        if (hprof && hp.last_il == il && hp.tA2 != 0) { hp.ab += tB0 - hp.tA2; }
+        uint64_t tB1 = tB0;
         if (!l.out_ready) {
             // the slot-map callback of this step did not start a job, so the misses of this layer
             // contribute nothing and the output is WRONG. Not expected (graph build arms the layer and
@@ -1169,30 +1227,16 @@ struct llama_moe_cache::impl {
             }
             memset(src->data, 0, ggml_nbytes(src));
         } else if (l.job_live) {
-            if (!pool->done()) {
-                const uint64_t t0 = moe_now_ns();
-                pool->wait();
-                ast.wait_ns += moe_now_ns() - t0;
-                ast.waited++;
-            }
-            // the last worker stores t_done just AFTER its finished increment, so done() can be seen first
-            uint64_t td;
-            while ((td = pool->t_done.load(std::memory_order_acquire)) < job_t_post) {
-                MOE_CPU_PAUSE();
-            }
-            ast.job_ns += td - job_t_post;
-            const uint64_t ts = pool->t_start.load(), tl = pool->t_last_start.load(), tb = pool->t_bar.load();
-            if (ts >= job_t_post && tl >= ts && tb >= tl && td >= tb) {
-                ast.start_ns      += ts - job_t_post;
-                ast.last_start_ns += tl - job_t_post;
-                ast.p1_ns         += tb - ts;
-                ast.p2_ns         += td - tb;
-                ast.timed++;
-            }
-            l.job_live = false;
+            consume_job();
         }
+        if (hprof) { tB1 = moe_now_ns(); }
         l.out_ready = false;
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+        if (hprof) {
+            const uint64_t tB2 = moe_now_ns();
+            hp.b_wait += tB1 - tB0; hp.b_up += tB2 - tB1; hp.n_b++;
+            hp.tB2 = tB2;
+        }
         return true;
     }
 
@@ -1290,6 +1334,10 @@ struct llama_moe_cache::impl {
         group & g = groups[l.ig];
 
         GGML_ASSERT(backend == devices[g.id].backend);
+        const uint64_t tA0 = hprof ? moe_now_ns() : 0;
+        if (hprof && hp.tB2 != 0) {
+            if (il == hp.last_il + 1) { hp.ba += tA0 - hp.tB2; hp.n_ba++; } else { hp.tok += tA0 - hp.tB2; hp.n_tok++; }
+        }
 
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
@@ -1323,9 +1371,8 @@ struct llama_moe_cache::impl {
             (int64_t) ids.size() == n_expert_used &&
             graph_reads(graph, l.ax, l.ax_base) && graph_reads(graph, l.aw, l.aw);
         if (async_step) {
-            if (l.job_live || std::any_of(layers.begin(), layers.end(), [](const layer & o) { return o.job_live; })) {
-                pool->wait(); // never expected: the result callback of the previous layer consumed it
-                for (layer & o : layers) { o.job_live = false; }
+            if (std::any_of(layers.begin(), layers.end(), [](const layer & o) { return o.job_live; })) {
+                consume_job(); // never expected: the result callback of the previous layer consumed it
             }
             xbuf.resize(ggml_nelements(l.ax));
             wbuf.resize(ggml_nelements(l.aw));
@@ -1333,6 +1380,7 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_get_async(backend, l.aw, wbuf.data(), 0, ggml_nbytes(l.aw));
         }
         ggml_backend_synchronize(backend);
+        const uint64_t tA1 = hprof ? moe_now_ns() : 0;
 
         size_t n_hit = 0;
         // llama-server never tears the model down, so a destructor-only report is unreadable in
@@ -1344,6 +1392,14 @@ struct llama_moe_cache::impl {
         if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+
+        // async CPU-miss step: start the misses' job BEFORE the uploads below -- an upload from
+        // pageable host memory blocks this thread for its whole PCIe transfer
+        const uint64_t tA1b = hprof ? moe_now_ns() : 0;
+        if (async_step) {
+            post_cpu_job(l, il);
+        }
+        const uint64_t tA1c = hprof ? moe_now_ns() : 0;
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -1367,11 +1423,10 @@ struct llama_moe_cache::impl {
         st.misses += fills.size();
         st.bytes  += bytes;
 
-        // CPU-miss mode: the same callback uploads the miss map, so planning and both maps stay in
-        // one place and in one order. plan() has just filled the staging vector.
-        if (async_step) {
-            post_cpu_job(l, il);
-        } else if (cpu_miss && l.miss_map != nullptr) {
+        // CPU-miss mode (per-matmul path): the same callback uploads the miss map, so planning and both
+        // maps stay in one place and in one order. plan() has just filled the staging vector.
+        const uint64_t tA1d = hprof ? moe_now_ns() : 0;
+        if (!async_step && cpu_miss && l.miss_map != nullptr) {
             ggml_backend_tensor_set_async(backend, l.miss_map, l.miss_stage.data(),
                                           0, ggml_nbytes(l.miss_map));
         }
@@ -1379,6 +1434,12 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
 
+        if (hprof && async_step) {
+            const uint64_t tA2 = moe_now_ns();
+            hp.a_sync += tA1 - tA0; hp.a_plan += tA1b - tA1; hp.a_post += tA1c - tA1b; hp.a_up += tA1d - tA1c; hp.a_tail += tA2 - tA1d;
+            hp.n_a++; hp.n_fill_layers += bytes > 0;
+            hp.tA2 = tA2; hp.last_il = il;
+        }
         return true;
     }
 
@@ -1410,6 +1471,16 @@ struct llama_moe_cache::impl {
         }
         if (ast.unready > 0) {
             LLAMA_LOG_ERROR("llama_moe_cache: async CPU pass: %zu results were requested with no job planned (wrong output)\n", ast.unready);
+        }
+        if (hprof && hp.n_a > 0 && hp.n_b > 0) {
+            const double na = hp.n_a, nb = hp.n_b;
+            LLAMA_LOG_INFO("llama_moe_cache: host profile (us per layer-step, %zu A / %zu B, %zu with uploads): A sync %.1f plan %.1f post %.1f upload %.1f tail %.1f | A->B %.1f | B wait %.1f upload %.1f | B->next A %.1f | token gap %.1f us x %zu\n",
+                hp.n_a, hp.n_b, hp.n_fill_layers, hp.a_sync/1e3/na, hp.a_plan/1e3/na, hp.a_post/1e3/na, hp.a_up/1e3/na, hp.a_tail/1e3/na,
+                hp.ab/1e3/nb, hp.b_wait/1e3/nb, hp.b_up/1e3/nb, hp.n_ba ? hp.ba/1e3/hp.n_ba : 0.0, hp.n_tok ? hp.tok/1e3/hp.n_tok : 0.0, hp.n_tok);
+            if (hp.n_p > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: host profile, posting a job (us): misses %.2f, quantize x %.2f, rest %.2f\n",
+                    hp.p_loop/1e3/hp.n_p, hp.p_quant/1e3/hp.n_p, hp.p_rest/1e3/hp.n_p);
+            }
         }
         if (ast.steps > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: async CPU pass: %zu steps, %zu jobs, %.2f misses/job, job %.1f us avg, result waited %zu times for %.1f us avg (%.1f us/step)\n",

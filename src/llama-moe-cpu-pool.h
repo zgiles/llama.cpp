@@ -21,6 +21,9 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #define MOE_CPU_PAUSE() _mm_pause()
+#if defined(__GNUC__) || defined(__clang__)
+#define MOE_CPU_X86_DISPATCH 1  // target("avx2") functions, picked at run time
+#endif
 #else
 #define MOE_CPU_PAUSE() std::this_thread::yield()
 #endif
@@ -31,6 +34,96 @@
 #endif
 
 namespace moe_cpu {
+
+// Bit-identical AVX2 version of quantize_row_q8_K_ref (ggml's x86 build uses the scalar reference,
+// ~8.6 us for a 2560-wide row, all of it on the async pass's critical path). Same max-element rule
+// (first element of the largest magnitude), same iscale = -127/max, and _mm256_round_ps rounds half to
+// even exactly like nearest_int. Returns false where AVX2 is unavailable (the caller falls back).
+#if defined(MOE_CPU_X86_DISPATCH)
+__attribute__((target("avx2"))) inline void moe_quantize_row_q8_K_avx2(const float * x, void * vy, int64_t k) {
+    constexpr int QK = 256;
+    uint8_t * y = (uint8_t *) vy;
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    for (int64_t ib = 0; ib < k / QK; ++ib, x += QK, y += 4 + QK + QK/16*2) {
+        __m256 vmax = _mm256_setzero_ps();
+        for (int j = 0; j < QK; j += 8) {
+            vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign, _mm256_loadu_ps(x + j)));
+        }
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+        const float amax = _mm_cvtss_f32(m4);
+        float * d = (float *) y;
+        int8_t * qs = (int8_t *) (y + 4);
+        int16_t * bsums = (int16_t *) (y + 4 + QK);
+        if (amax == 0.0f) {
+            *d = 0.0f;
+            memset(qs, 0, QK);
+            memset(bsums, 0, QK/16*sizeof(int16_t)); // the reference leaves them; zero is what they sum to
+            continue;
+        }
+        float max = 0.0f;
+        const __m256 va = _mm256_set1_ps(amax);
+        for (int j = 0; j < QK; j += 8) {
+            const int msk = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(sign, _mm256_loadu_ps(x + j)), va, _CMP_EQ_OQ));
+            if (msk) {
+                max = x[j + __builtin_ctz(msk)];
+                break;
+            }
+        }
+        const float iscale = -127.f/max;
+        const __m256 vs = _mm256_set1_ps(iscale);
+        const __m256i v127 = _mm256_set1_epi32(127);
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for (int j = 0; j < QK; j += 32) {
+            __m256i q[4];
+            for (int t = 0; t < 4; ++t) {
+                const __m256 v = _mm256_round_ps(_mm256_mul_ps(vs, _mm256_loadu_ps(x + j + 8*t)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                q[t] = _mm256_min_epi32(_mm256_cvtps_epi32(v), v127);
+            }
+            // bsums over 16 consecutive values: q[0]+q[1] and q[2]+q[3]
+            for (int h = 0; h < 2; ++h) {
+                const __m256i sum = _mm256_add_epi32(q[2*h], q[2*h + 1]);
+                __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+                s4 = _mm_hadd_epi32(s4, s4);
+                s4 = _mm_hadd_epi32(s4, s4);
+                bsums[(j + 16*h)/16] = (int16_t) _mm_cvtsi128_si32(s4);
+            }
+            const __m256i p16 = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+            _mm256_storeu_si256((__m256i *) (qs + j), _mm256_permutevar8x32_epi32(p16, perm));
+        }
+        *d = 1/iscale;
+    }
+}
+#endif
+
+inline bool moe_quantize_row_q8_K(const float * x, void * vy, int64_t k) {
+#if defined(MOE_CPU_X86_DISPATCH)
+    static const bool avx2 = __builtin_cpu_supports("avx2");
+    if (avx2 && k % 256 == 0) {
+        moe_quantize_row_q8_K_avx2(x, vy, k);
+        return true;
+    }
+#endif
+    (void) x; (void) vy; (void) k;
+    return false;
+}
+
+// Copy n bytes that MANY threads copy at the same moment (a buffer another core just wrote), one
+// 64-byte line at a time, each thread starting at a different line. MEASURED (bench-moe-pool, 44
+// threads on 2 sockets): all threads memcpy'ing the same 2.5 KB front to back cost ~25 us each --
+// every reader queued on the same line at the same time; spreading the start lines cut it ~3x.
+inline void moe_copy_spread(void * dst, const void * src, size_t n, int ith, int nth) {
+    const size_t nl = (n + 63) / 64;
+    const size_t l0 = nl * (size_t) ith / (size_t) std::max(nth, 1);
+    for (size_t k = 0; k < nl; ++k) {
+        const size_t o = ((l0 + k) % nl) * 64;
+        memcpy((uint8_t *) dst + o, (const uint8_t *) src + o, std::min<size_t>(64, n - o));
+    }
+}
+
+
+
 
 inline uint64_t moe_now_ns() {
     return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -48,6 +141,7 @@ inline uint64_t moe_now_ns() {
 // barriers, plus a GPU<->CPU split transition per matmul.
 struct moe_cpu_job {
     static constexpr int max_miss = 64;
+    static constexpr int max_miss_local = 16;  // mode 1: per-thread quantized h copies
 
     int n_miss = 0;
     int n_embd = 0;
@@ -73,6 +167,14 @@ struct moe_cpu_job {
     uint8_t    * hq      = nullptr; // [n_miss][hq_row]
     float      * out     = nullptr; // [n_embd]
     float      * ybuf    = nullptr; // [n_miss][n_embd] per-expert down outputs (phase 2 items), then reduced into out
+    // 0 = blocked items: 32-row phase 1 blocks quantized in place, (expert, row block) phase 2 items,
+    //     serial reduction by the last finisher -- the fallback for jobs too big for mode 2's buffers.
+    // 2 = balanced rows: phase 1 splits all (miss, row) pairs evenly and writes h as F32; behind a
+    //     second barrier the threads quantize h in parallel; in phase 2 each thread copies every miss's
+    //     quantized h and owns a range of OUTPUT rows across all misses, writing out directly (no
+    //     reduction). MEASURED (bench-moe-pool, 44 threads, 1/2/3/5 misses): mode 0 46/62/97/129 us,
+    //     mode 2 43/63/81/124 us; in the server the average job went 80.4 -> 71.5 us.
+    int          mode    = 2;
     int          dbg     = 0;       // bench only: 1 = skip phase 1 (hq pre-filled), 2 = phase 2 reads the rows without the dot
 
     ggml_vec_dot_t    vd_gate = nullptr, vd_up = nullptr, vd_down = nullptr;
@@ -104,6 +206,8 @@ struct moe_cpu_pool {
     std::atomic<uint64_t> gen      { 0 };            // job sequence; idle workers spin here
     alignas(64) std::atomic<int>      arrived  { 0 };  // phase 1 arrivals (RMW only)
     alignas(64) std::atomic<uint64_t> bar_gen  { 0 };  // = gen once all arrived; barrier waiters spin here
+    alignas(64) std::atomic<int>      arrived2 { 0 };  // mode 2: arrivals after the parallel quantize
+    alignas(64) std::atomic<uint64_t> bar2_gen { 0 };
     alignas(64) std::atomic<int>      finished { 0 };  // phase 2 completions (RMW only)
     alignas(64) std::atomic<uint64_t> done_gen { 0 };  // = gen once all finished; the poster spins here
     alignas(64) std::atomic<uint64_t> t_done   { 0 };
@@ -112,6 +216,7 @@ struct moe_cpu_pool {
     alignas(64) std::atomic<uint64_t> t_bar    { 0 };  // last worker through phase 1
     alignas(64) std::atomic<bool>     stop     { false };
     uint64_t posted = 0;                               // poster-side copy of the current gen
+
     // debug (bench): per-thread phase-2 begin/end, written only when dbg_p2 is non-empty
     std::vector<uint64_t> dbg_p2b, dbg_p2e;
 
@@ -150,6 +255,7 @@ struct moe_cpu_pool {
     void post(const moe_cpu_job * j) {
         job = j;
         arrived.store(0, std::memory_order_relaxed);
+        arrived2.store(0, std::memory_order_relaxed);
         finished.store(0, std::memory_order_relaxed);
         t_start.store(0, std::memory_order_relaxed);
         t_last_start.store(0, std::memory_order_relaxed);
@@ -238,7 +344,7 @@ struct moe_cpu_pool {
 
     // the last worker to finish: out = sum_m w_m * y_m (phase 2 left per-expert rows in ybuf)
     static void finish(const moe_cpu_job & j) {
-        if (j.f32) {
+        if (j.f32 || j.mode == 2) {
             return;
         }
         for (int r = 0; r < j.n_embd; ++r) {
@@ -268,13 +374,13 @@ struct moe_cpu_pool {
             alignas(64) uint8_t xu_loc[8192];
             const void * xg = j.xq_gate;
             const void * xu = j.xq_up;
-            if (i1 > i0 && !j.f32 && j.xq_bytes <= sizeof(xg_loc)) {
-                memcpy(xg_loc, j.xq_gate, j.xq_bytes);
+            if ((i1 > i0 || j.mode == 2) && !j.f32 && j.xq_bytes <= sizeof(xg_loc)) {
+                moe_copy_spread(xg_loc, j.xq_gate, j.xq_bytes, ith, nth);
                 xg = xg_loc;
                 if (j.xq_up == j.xq_gate) {
                     xu = xg_loc;
                 } else {
-                    memcpy(xu_loc, j.xq_up, j.xq_bytes);
+                    moe_copy_spread(xu_loc, j.xq_up, j.xq_bytes, ith, nth);
                     xu = xu_loc;
                 }
             }
@@ -293,6 +399,20 @@ struct moe_cpu_pool {
                         j.hf[m*j.n_ff + r] = (float) (g/(1.0 + exp(-g)) * u);
                     }
                 }
+            } else if (j.mode == 2) {
+                // even split of all (miss, row) pairs: thread ith takes rows [a, b) of the concatenation
+                const int R = j.n_miss * j.n_ff;
+                const int a = (int) ((int64_t) R * ith / nth);
+                const int b = (int) ((int64_t) R * (ith + 1) / nth);
+                for (int i = (j.dbg & 1) ? b : a; i < b; ++i) {
+                    const int m = i / j.n_ff;
+                    const int r = i % j.n_ff;
+                    float g, u;
+                    j.vd_gate(j.n_embd, &g, 0, j.gate[nd][m] + (size_t) r*j.gate_row, 0, xg, 0, 1);
+                    j.vd_up  (j.n_embd, &u, 0, j.up[nd][m]   + (size_t) r*j.up_row,   0, xu, 0, 1);
+                    j.hf[i] = g/(1.0f + expf(-g)) * u;
+                }
+
             } else
             for (int i = (j.dbg & 1) ? i1 : i0; i < i1; ++i) {
                 const int m = i / nb;
@@ -317,6 +437,27 @@ struct moe_cpu_pool {
             }
         }
 
+        if (j.mode == 2 && !j.f32) {
+            // quantize h to the down projection's vec_dot type in parallel, block by block, so phase 2
+            // copies 680 bytes per miss instead of 2.5 KB of F32 (the copy is contended, see below)
+            const int nb = j.n_ff / j.blk;
+            const int B  = j.n_miss * nb;
+            const int a  = (int) ((int64_t) B * ith / nth);
+            const int b  = (int) ((int64_t) B * (ith + 1) / nth);
+            for (int i = a; i < b; ++i) {
+                const int m = i / nb;
+                const int k = i % nb;
+                j.q_h(j.hf + (size_t) m*j.n_ff + k*j.blk, j.hq + m*j.hq_row + k*j.blk_bytes, j.blk);
+            }
+            if (arrived2.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
+                bar2_gen.store(my_gen, std::memory_order_release);
+            } else {
+                while (bar2_gen.load(std::memory_order_acquire) != my_gen) {
+                    MOE_CPU_PAUSE();
+                }
+            }
+        }
+
         // phase 2: down rows, weighted and summed over the misses
         if (!dbg_p2b.empty()) { dbg_p2b[ith] = moe_now_ns(); }
         if (j.f32) {
@@ -334,6 +475,30 @@ struct moe_cpu_pool {
                     acc += j.wt[m]*d;
                 }
                 j.out[r] = (float) acc;
+            }
+        } else if (j.mode == 2) {
+            // a private copy of every miss's quantized h (written moments ago by all the other threads:
+            // copy first, never dot against the shared buffer -- see moe_copy_spread), then this
+            // thread's own output rows over ALL the misses, so out is written with no reduction step
+            alignas(64) uint8_t hqloc[moe_cpu_job::max_miss_local][4352];
+            const int nm = j.n_miss;
+            GGML_ASSERT(nm <= moe_cpu_job::max_miss_local && j.hq_row <= sizeof(hqloc[0]));
+            const int nl = (j.n_embd + 15) / 16;   // whole 64-byte lines of out per thread
+            const int r0 = std::min(j.n_embd, (int) ((int64_t) nl * ith / nth) * 16);
+            const int r1 = std::min(j.n_embd, (int) ((int64_t) nl * (ith + 1) / nth) * 16);
+            if (r1 > r0) {
+                for (int m = 0; m < nm; ++m) {
+                    moe_copy_spread(hqloc[m], j.hq + m*j.hq_row, j.hq_row, ith, nth);
+                }
+                for (int r = r0; r < r1; ++r) {
+                    float acc = 0.0f;
+                    for (int m = 0; m < nm; ++m) {
+                        float y;
+                        j.vd_down(j.n_ff, &y, 0, j.down[nd][m] + (size_t) r*j.down_row, 0, hqloc[m], 0, 1);
+                        acc += j.wt[m]*y;
+                    }
+                    j.out[r] = acc;
+                }
             }
         } else {
             // items of (expert, contiguous block of rows), like phase 1, into per-expert outputs that the
