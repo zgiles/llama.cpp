@@ -488,6 +488,10 @@ struct llama_moe_cache::impl {
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
         size_t buf_size = 0;
+
+        // autonomous decode: admission uploads go on a second stream (see copy_auton)
+        ggml_backend_t       side = nullptr;  // a second backend of the same device = its own stream
+        ggml_backend_event_t mark = nullptr;  // "the compute stream got here", recorded per upload batch
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -1051,6 +1055,26 @@ struct llama_moe_cache::impl {
                 auton = ok;
             }
             if (auton) {
+                // GGML_MOE_CACHE_SIDE_UPLOAD (default 1): admission uploads on a second stream
+                const char * env_su = getenv("GGML_MOE_CACHE_SIDE_UPLOAD");
+                bool side_ok = env_su == nullptr || atoi(env_su) != 0;
+                for (device & d : devices) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                    ggml_backend_dev_props props;
+                    if (side_ok && dev != nullptr) {
+                        ggml_backend_dev_get_props(dev, &props);
+                        side_ok = props.caps.events && props.caps.async;
+                    }
+                    if (side_ok) {
+                        d.side = ggml_backend_dev_init(dev, nullptr);
+                        d.mark = d.side ? ggml_backend_event_new(dev) : nullptr;
+                        side_ok = d.side != nullptr && d.mark != nullptr;
+                    }
+                }
+                side_up = side_ok;
+                if (!side_up) {
+                    free_side();
+                }
                 au.resize(layers.size());
                 for (size_t il = 0; il < layers.size(); ++il) {
                     if (layers[il].cpu_out == nullptr) {
@@ -1067,7 +1091,13 @@ struct llama_moe_cache::impl {
                     a.flag_in  = (uint32_t *) p; p += 64;
                     a.flag_out = (uint32_t *) p;
                     *a.flag_in = *a.flag_out = 0;
+                    if (side_up) {
+                        a.up_done = ggml_backend_event_new(ggml_backend_get_device(devices[groups[layers[il].ig].id].backend));
+                        GGML_ASSERT(a.up_done != nullptr);
+                    }
                 }
+                LLAMA_LOG_INFO("%s: async CPU-miss mode: admission uploads %s\n", __func__, side_up ?
+                    "on a side stream, visible one token later (GGML_MOE_CACHE_SIDE_UPLOAD=0 to disable)" : "on the compute stream");
             }
             LLAMA_LOG_INFO("%s: async CPU-miss mode: %s\n", __func__, auton ?
                 "GPU-autonomous decode (device-side waits on pool flags, cache planning one token behind)" :
@@ -1115,6 +1145,7 @@ struct llama_moe_cache::impl {
             // thread 0 waits for a flag no device will write, and the pool's stop flag ends that
             pool.reset();
         }
+        free_side();
 #if defined(__linux__)
         for (auto & [p, sz] : mirror_maps) {
             munmap(p, sz);
@@ -1294,6 +1325,8 @@ struct llama_moe_cache::impl {
         uint64_t   task     = 0;        // pool job number of the last step
         uint32_t   seq      = 0;
         bool       pending  = false;    // ids holds a step not yet planned
+        ggml_backend_event_t up_done = nullptr; // side stream: this layer's last admission uploads landed
+        bool       up_pending = false;  // ... and the compute stream has not been made to wait for it
     };
     std::vector<au_layer> au;
     ggml_tensor * au_buf = nullptr;
@@ -1302,6 +1335,51 @@ struct llama_moe_cache::impl {
     std::atomic<size_t> au_jobs { 0 }, au_misses { 0 }, au_fallback { 0 };
     uint64_t au_fill_ns = 0;
     size_t   au_fill_n  = 0;
+
+    // Admission uploads on a side stream. On the compute stream an upload is a stream operation like
+    // a kernel: the next kernel waits for the copy, ~220 us per 2.6 MiB expert over PCIe 3.0, a few
+    // per token. Planning already runs a token behind, so an admitted expert is not needed by the
+    // device this step: copy_auton hides it from this step's view (the pool computes it, like any
+    // miss), queues its upload on the side stream after an event that orders it behind everything
+    // the compute stream already has queued (earlier steps may still read the victim slot), and
+    // records up_done; the next step of the layer makes the compute stream wait for up_done (long
+    // since complete) before its view exposes the slot. Everything else that reads cache slots
+    // (prompt batches, non-autonomous steps) first joins all outstanding uploads (join_side).
+    bool side_up      = false;
+    bool any_up_pend  = false;
+
+    void join_side(ggml_backend_t backend) {
+        if (!any_up_pend) {
+            return;
+        }
+        for (au_layer & a : au) {
+            if (a.up_pending) {
+                ggml_backend_event_wait(backend, a.up_done);
+                a.up_pending = false;
+            }
+        }
+        any_up_pend = false;
+    }
+
+    void free_side() {
+        for (au_layer & a : au) {
+            if (a.up_done) {
+                ggml_backend_event_free(a.up_done);
+                a.up_done = nullptr;
+            }
+        }
+        for (device & d : devices) {
+            if (d.side) {
+                ggml_backend_synchronize(d.side);
+                ggml_backend_free(d.side);
+                d.side = nullptr;
+            }
+            if (d.mark) {
+                ggml_backend_event_free(d.mark);
+                d.mark = nullptr;
+            }
+        }
+    }
 
     static void setup_task_cb(void * ctx, moe_cpu_task & t) {
         static_cast<impl *>(ctx)->setup_task(t);
@@ -1352,6 +1430,13 @@ struct llama_moe_cache::impl {
             pool->wait(a.task);
         }
 
+        // the previous step's admission uploads of this layer: the compute stream waits for them
+        // (device side, long complete) before this step's view can expose those slots
+        if (a.up_pending) {
+            ggml_backend_event_wait(backend, a.up_done);
+            a.up_pending = false;
+        }
+
         // plan the PREVIOUS token's step of this layer
         fills.clear();
         if (a.pending) {
@@ -1376,6 +1461,12 @@ struct llama_moe_cache::impl {
             const int32_t s = slots[e];
             a.view[e] = (s >= 0 && s < db) ? s : db + e % nd;
         }
+        device & d = devices[g.id];
+        if (d.side != nullptr) {
+            for (const auto & f : fills) {
+                a.view[f.expert] = db + f.expert % nd;  // uploading: not visible until the next step
+            }
+        }
 
         // this step's inputs to pinned memory, then the flag the pool waits for
         const uint32_t seq = ++au_seq == 0 ? ++au_seq : au_seq;
@@ -1393,7 +1484,16 @@ struct llama_moe_cache::impl {
         // admissions after the flag, so the pool starts first (an upload from pageable memory blocks)
         if (!fills.empty()) {
             const uint64_t t0 = moe_now_ns();
-            stats_small.bytes += upload_fills(backend, l, g);
+            if (d.side != nullptr) {
+                ggml_backend_event_record(d.mark, backend);
+                ggml_backend_event_wait(d.side, d.mark);
+                stats_small.bytes += upload_fills(d.side, l, g);
+                ggml_backend_event_record(a.up_done, d.side);
+                a.up_pending = true;
+                any_up_pend  = true;
+            } else {
+                stats_small.bytes += upload_fills(backend, l, g);
+            }
             au_fill_ns += moe_now_ns() - t0;
             au_fill_n++;
         }
@@ -1523,6 +1623,7 @@ struct llama_moe_cache::impl {
             stats_copy.stale++;
             return 0;
         }
+        join_side(backend);
         int64_t n = 1;
         while (e + n <= last && slots[e + n] == slots[e] + n && slots[e + n] < db) {
             n++;
@@ -1622,6 +1723,7 @@ struct llama_moe_cache::impl {
             // and a deferred plan of this layer is dropped (only its recency/stat update is lost)
             pool->wait();
             au[il].pending = false;
+            join_side(backend);
         }
         if (async_step) {
             if (std::any_of(layers.begin(), layers.end(), [](const layer & o) { return o.job_live; })) {
