@@ -518,6 +518,7 @@ struct llama_moe_cache::impl {
         size_t hits   = 0;
         size_t misses = 0;
         size_t bytes  = 0;
+        size_t stale  = 0;  // copy_experts: stale dummy slots refused (served from host instead)
     };
 
     static constexpr int64_t max_batch = 32;
@@ -1487,12 +1488,21 @@ struct llama_moe_cache::impl {
         }
 
         // large batches only read the cache, so the experts used in generation stay in it
+        // Resident means a REAL slot: in CPU-miss mode an expert the decode path computed on the CPU
+        // keeps its dummy slot index (>= dummy_base, zero-filled) in the host map until it is
+        // selected again (plan() only clears the selected experts), and copying that would compute
+        // the expert with zero weights in every later prompt batch of this layer.
         const int32_t * slots = g.slru.slot_map[b.il];
+        const int32_t   db    = g.slru.dummy_base;
         if (slots == nullptr || slots[e] < 0) {
             return 0;
         }
+        if (slots[e] >= db) {
+            stats_copy.stale++;
+            return 0;
+        }
         int64_t n = 1;
-        while (e + n <= last && slots[e + n] == slots[e] + n) {
+        while (e + n <= last && slots[e + n] == slots[e] + n && slots[e + n] < db) {
             n++;
         }
 
@@ -1723,8 +1733,8 @@ struct llama_moe_cache::impl {
                     ast.start_ns/1e3/ast.timed, ast.last_start_ns/1e3/ast.timed, ast.p1_ns/1e3/ast.timed, ast.p2_ns/1e3/ast.timed);
             }
         }
-        if (stats_copy.hits > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+        if (stats_copy.hits > 0 || stats_copy.stale > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB, %zu stale dummy slots read from host instead\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0, stats_copy.stale);
         }
     }
 };
