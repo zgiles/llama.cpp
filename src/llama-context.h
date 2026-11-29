@@ -382,11 +382,13 @@ private:
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
+        std::vector<int32_t> count; // tokens of the ubatch that selected each expert
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            count.clear();
         }
     };
 

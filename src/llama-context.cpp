@@ -2832,15 +2832,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_synchronize(backend);
 
         st.used.assign(n_expert, false);
+        st.count.assign(n_expert, 0);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+                st.count[id]++;
             }
         }
 
         st.ids = ids;
+
+        // not from the warmup: it selects every expert, so its choice of experts means nothing
+        if (lctx->moe_cache && !lctx->cparams.warmup) {
+            lctx->moe_cache->prefill_fill(backend, src, st.count);
+        }
     }
 
     // group consecutive experts and copy them together

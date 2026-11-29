@@ -119,6 +119,35 @@ struct moe_cache_slru {
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;
 
+    // Never-assigned real slots exist only after start-up: an eviction reassigns its slot at
+    // once, so no slot ever becomes free again and a cursor over [0, n_real) finds them all.
+    int32_t free_cursor = 0;
+
+    // a real slot that holds no expert yet, -1 once the cache has filled
+    int32_t free_slot() {
+        while (free_cursor < n_real && key_of[free_cursor] >= 0) {
+            free_cursor++;
+        }
+        return free_cursor < n_real ? free_cursor : -1;
+    }
+
+    // Prompt-batch fill: place expert e of layer il in a FREE slot. Never evicts, so it cannot
+    // displace anything decode has cached; returns the slot or -1.
+    int32_t fill_free(int32_t il, int32_t e) {
+        int32_t * slots = slot_map[il];
+        if (slots[e] >= 0 && slots[e] < dummy_base) {
+            return -1;
+        }
+        const int32_t s = free_slot();
+        if (s < 0) {
+            return -1;
+        }
+        key_of[s] = il*n_expert + e;
+        slots[e]  = s;
+        move(s, false);  // probation MRU: the first victims once decode starts admitting
+        return s;
+    }
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t n_expert_used_hint) {
         this->n_expert = n_expert;
         this->n_slots  = n_slots;
@@ -530,6 +559,11 @@ struct llama_moe_cache::impl {
     bool lru_insert  = false;
     bool do_validate = false;
 
+    // GGML_MOE_CACHE_PREFILL_FILL (default 1): prompt batches place the experts they upload anyway
+    // in never-used slots, at most an equal share per layer (see prefill_fill)
+    bool prefill_fill_on = true;
+    std::vector<int32_t> n_prefill_filled; // per layer
+
     // GGML_MOE_CACHE_STATS_EVERY=N: log the hit rate and miss profile every N plan() calls
     uint64_t stats_every = 0;
     uint64_t n_planned   = 0;
@@ -545,6 +579,7 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t bytes  = 0;
         size_t stale  = 0;  // copy_experts: stale dummy slots refused (served from host instead)
+        size_t filled = 0;  // prefill_fill: experts placed in free slots by prompt batches
     };
 
     static constexpr int64_t max_batch = 32;
@@ -726,6 +761,10 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
+        n_prefill_filled.assign(model.layers.size(), 0);
+        if (const char * env = getenv("GGML_MOE_CACHE_PREFILL_FILL")) {
+            prefill_fill_on = atoi(env) != 0;
+        }
         if (const char * env = getenv("GGML_MOE_CACHE_CPU_MISS")) {
             cpu_miss = atoi(env) != 0;
         }
@@ -1598,6 +1637,71 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    // Prompt batches only READ the cache (see copy_experts), so after start-up the cache fills
+    // only as fast as decode admits -- in CPU-miss mode one expert per layer per step, behind a
+    // doorkeeper. A cold prompt therefore runs on a nearly empty cache and uploads almost every
+    // expert of every ubatch from host memory. MEASURED 2026-11-29, cold 80K-token agent prompt:
+    // 162 s TTFT in CPU-miss mode vs 130 s in cache-only mode, whose admit-every-miss policy fills
+    // the cache from the prompt's small batches; 777K of the 928K expert copies came from host.
+    //
+    // The ubatch uploads each selected expert that is not cached anyway, so uploading it into a
+    // FREE slot and copying it on the device costs no extra PCIe traffic, only a device-to-device
+    // copy. Free slots exist only until the cache first fills, and this never evicts, so it cannot
+    // displace what decode cached; steady-state behaviour is unchanged. Each layer takes at most an
+    // equal share of the slots, so the first layers of the first ubatch cannot claim the whole
+    // cache and decode starts from a balanced one (filled slots sit in probation, evicted first).
+    std::vector<int32_t> fill_order;
+
+    void prefill_fill(ggml_backend_t backend, const ggml_tensor * w, const std::vector<int32_t> & count) {
+        if (!prefill_fill_on) {
+            return;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const int32_t il = it->second.il;
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        if (backend != devices[g.id].backend || g.slru.free_slot() < 0) {
+            return;
+        }
+        const int32_t share = g.slru.n_real / std::max<int32_t>((int32_t) g.layers.size(), 1);
+        int32_t & n_done = n_prefill_filled[il];
+        // the experts this ubatch selected most first: a 2K-token ubatch selects nearly every expert
+        // of a layer, and its most used ones are the best guess at what decode will want next
+        fill_order.clear();
+        for (int32_t e = 0; e < (int32_t) count.size(); ++e) {
+            if (count[e] > 0) {
+                fill_order.push_back(e);
+            }
+        }
+        std::stable_sort(fill_order.begin(), fill_order.end(), [&](int32_t a, int32_t b) { return count[a] > count[b]; });
+        fills.clear();
+        for (int32_t e : fill_order) {
+            if (n_done >= share) {
+                break;
+            }
+            const int32_t s = g.slru.fill_free(il, e);
+            if (s < 0) {
+                if (g.slru.free_slot() < 0) {
+                    break;
+                }
+                continue; // already resident
+            }
+            fills.push_back({ e, s });
+            n_done++;
+        }
+        if (fills.empty()) {
+            return;
+        }
+        std::sort(fills.begin(), fills.end(), [](const moe_cache_slru::fill & a, const moe_cache_slru::fill & b) { return a.expert < b.expert; });
+        join_side(backend);
+        stats_copy.filled += fills.size();
+        upload_fills(backend, l, g);
+        fills.clear();
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -1857,8 +1961,8 @@ struct llama_moe_cache::impl {
                     ast.start_ns/1e3/ast.timed, ast.last_start_ns/1e3/ast.timed, ast.p1_ns/1e3/ast.timed, ast.p2_ns/1e3/ast.timed);
             }
         }
-        if (stats_copy.hits > 0 || stats_copy.stale > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB, %zu stale dummy slots read from host instead\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0, stats_copy.stale);
+        if (stats_copy.hits > 0 || stats_copy.stale > 0 || stats_copy.filled > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB, %zu stale dummy slots read from host instead, %zu free slots filled\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0, stats_copy.stale, stats_copy.filled);
         }
     }
 };
@@ -1905,6 +2009,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
     return pimpl->copy(backend, src, dst, graph);
+}
+
+void llama_moe_cache::prefill_fill(ggml_backend_t backend, const ggml_tensor * w, const std::vector<int32_t> & count) {
+    pimpl->prefill_fill(backend, w, count);
 }
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
