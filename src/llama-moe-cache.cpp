@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <memory>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -109,6 +111,9 @@ struct moe_cache_slru {
     bool                  lru_insert    = false;  // GGML_MOE_CACHE_LRU_INSERT
     uint32_t              admit_window  = 0;      // CPU-miss doorkeeper, in plan() calls (0 = off)
     bool                  do_validate   = false;  // GGML_MOE_CACHE_VALIDATE
+    // GGML_MOE_CACHE_TRACE=path: append every plan() call as int16 {il, n_ids, ids[n_ids]}, for
+    // offline cache simulation (hit rate vs size, eviction/admission policies, the Belady bound)
+    std::shared_ptr<FILE> trace;
 
     std::vector<uint32_t> seen; // [n_expert]
     uint32_t seen_gen = 0;
@@ -155,6 +160,12 @@ struct moe_cache_slru {
         }
         win_tokens_report = win_tokens;
         seen.assign(n_expert, 0);
+        if (const char * env = getenv("GGML_MOE_CACHE_TRACE"); env && *env) {
+            if (FILE * f = fopen(env, "wb")) {
+                setvbuf(f, nullptr, _IOFBF, 1 << 20);
+                trace.reset(f, [](FILE * f) { fclose(f); });
+            }
+        }
     }
 
     // GGML_MOE_CACHE_VALIDATE=1: assert the SLRU lists are well formed. A doubly linked list
@@ -291,6 +302,17 @@ struct moe_cache_slru {
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit) {
         fills.clear();
         n_hit = 0;
+
+        if (trace) {
+            int16_t rec[2 + 1024];
+            const size_t n = std::min<size_t>(n_ids, 1024);
+            rec[0] = (int16_t) il;
+            rec[1] = (int16_t) n;
+            for (size_t i = 0; i < n; ++i) {
+                rec[2 + i] = (int16_t) ids[i];
+            }
+            fwrite(rec, sizeof(int16_t), 2 + n, trace.get());
+        }
 
         n_plan++;
         if (++seen_gen == 0) {
