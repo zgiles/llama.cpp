@@ -1051,11 +1051,18 @@ struct llama_moe_cache::impl {
                     ok = ok && w != nullptr && wr != nullptr && (s_wait == nullptr || s_wait == w);
                     s_wait = w;
                     s_write = wr;
+                    const char * env_zc = getenv("GGML_MOE_CACHE_ZERO_COPY");
+                    if (env_zc == nullptr || atoi(env_zc) != 0) {
+                        s_copy = reg ? (copy_mapped_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_from_host_mapped") : nullptr;
+                    }
                 }
                 auton = ok;
             }
             if (auton) {
                 // GGML_MOE_CACHE_SIDE_UPLOAD (default 1): admission uploads on a second stream
+                if (const char * env = getenv("GGML_MOE_CACHE_UPLOAD_CHUNK")) {
+                    upload_chunk = (size_t) std::max(0LL, atoll(env));
+                }
                 const char * env_su = getenv("GGML_MOE_CACHE_SIDE_UPLOAD");
                 bool side_ok = env_su == nullptr || atoi(env_su) != 0;
                 for (device & d : devices) {
@@ -1315,6 +1322,19 @@ struct llama_moe_cache::impl {
     bool           auton   = false;
     stream_wait_t  s_wait  = nullptr;
     stream_write_t s_write = nullptr;
+    // the result and view uploads of autonomous decode as a kernel reading mapped pinned memory, so
+    // they never queue in the copy engine behind admission uploads (GGML_MOE_CACHE_ZERO_COPY=0: memcpy)
+    typedef bool (*copy_mapped_t)(ggml_backend_t, ggml_tensor *, size_t, const void *, size_t);
+    copy_mapped_t  s_copy  = nullptr;
+    std::atomic<size_t> zc_fallback { 0 };
+    void upload_small(ggml_backend_t backend, ggml_tensor * dst, const void * data, size_t size) {
+        if (s_copy == nullptr || !s_copy(backend, dst, 0, data, size)) {
+            if (s_copy != nullptr) {
+                zc_fallback.fetch_add(1, std::memory_order_relaxed);
+            }
+            ggml_backend_tensor_set_async(backend, dst, data, 0, size);
+        }
+    }
     struct au_layer {
         float    * x        = nullptr;  // [n_embd]   pinned, written by the device
         float    * w        = nullptr;  // [n_expert_used]
@@ -1345,6 +1365,8 @@ struct llama_moe_cache::impl {
     // records up_done; the next step of the layer makes the compute stream wait for up_done (long
     // since complete) before its view exposes the slot. Everything else that reads cache slots
     // (prompt batches, non-autonomous steps) first joins all outstanding uploads (join_side).
+    // GGML_MOE_CACHE_UPLOAD_CHUNK (bytes, 0 = whole runs): the piece size of admission uploads
+    size_t upload_chunk = 0;
     bool side_up      = false;
     bool any_up_pend  = false;
 
@@ -1411,8 +1433,17 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
-                bytes += n*expert_size;
+                // in pieces of at most upload_chunk bytes: a small critical-path copy (the CPU pass's
+                // result upload) queues in the device's copy engine behind whatever bulk copy it has
+                // in flight, so big pieces make it wait (MEASURED, RTX 5090 / PCIe 3.0: a 16 KiB
+                // upload behind 2.6 MiB pieces 467 us, 256 KiB 225 us, 64 KiB 80 us; idle 14 us)
+                const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
+                const size_t    off = fills[i].slot*expert_size, len = n*expert_size;
+                const size_t    piece = upload_chunk > 0 ? upload_chunk : len;
+                for (size_t o = 0; o < len; o += piece) {
+                    ggml_backend_tensor_set_async(backend, bank, src + o, off + o, std::min(piece, len - o));
+                }
+                bytes += len;
                 i += n;
             }
         }
@@ -1498,7 +1529,7 @@ struct llama_moe_cache::impl {
             au_fill_n++;
         }
 
-        ggml_backend_tensor_set_async(backend, dst, a.view, 0, ggml_nbytes(src));
+        upload_small(backend, dst, a.view, ggml_nbytes(src));
 
         a.pending   = true;
         l.out_ready = true;
@@ -1545,7 +1576,7 @@ struct llama_moe_cache::impl {
                 pool->wait(a.task);
                 au_fallback.fetch_add(1, std::memory_order_relaxed);
             }
-            ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+            upload_small(backend, dst, src->data, ggml_nbytes(src));
             return true;
         }
         const uint64_t tB0 = hprof ? moe_now_ns() : 0;
@@ -1838,9 +1869,9 @@ struct llama_moe_cache::impl {
             }
         }
         if (auton && ast.steps > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: autonomous decode: %zu steps, %zu jobs, %.2f misses/job, %zu host-side fallbacks, %zu admission uploads taking %.1f us each on the graph thread\n",
+            LLAMA_LOG_INFO("llama_moe_cache: autonomous decode: %zu steps, %zu jobs, %.2f misses/job, %zu host-side fallbacks, %zu admission uploads taking %.1f us each on the graph thread, small uploads %s (%zu memcpy fallbacks)\n",
                 ast.steps, au_jobs.load(), au_jobs.load() ? (double) au_misses.load()/au_jobs.load() : 0.0, au_fallback.load(),
-                au_fill_n, au_fill_n ? au_fill_ns/1e3/au_fill_n : 0.0);
+                au_fill_n, au_fill_n ? au_fill_ns/1e3/au_fill_n : 0.0, s_copy ? "zero-copy" : "memcpy", zc_fallback.load());
             if (pool && pool->d_n.load() > 0) {
                 const double n = (double) pool->d_n.load();
                 LLAMA_LOG_INFO("llama_moe_cache: autonomous decode, per job with misses: inputs seen -> set up %.1f us, -> result %.1f us\n",

@@ -6444,8 +6444,47 @@ static bool ggml_backend_cuda_stream_write_u32(ggml_backend_t backend, void * ho
 #endif
 }
 
+// ggml_backend_cuda_copy_from_host_mapped: on the backend's stream, a KERNEL copies size bytes of
+// device-mapped pinned host memory into dst (a device tensor) at offset. Unlike an async memcpy it
+// does not go through the copy engine, so it does not queue behind bulk host->device copies other
+// streams have in flight. MEASURED (RTX 5090, PCIe 3.0 x16) for 16 KiB while 2.6 MiB uploads run on
+// another stream: 467 us as a memcpy, 95 us as this kernel (23 us if those uploads come in 64 KiB
+// pieces); idle 14 vs 9 us. For small latency-critical transfers only: SM loads over PCIe are much
+// slower than the copy engine for bulk data. Returns false if the memory is not device-mapped.
+static __global__ void k_copy_from_host_mapped(const char * __restrict__ src, char * __restrict__ dst, size_t n) {
+    const size_t n16 = (((uintptr_t) src | (uintptr_t) dst) & 15) == 0 ? n / 16 : 0;
+    for (size_t i = blockIdx.x*(size_t) blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x*blockDim.x) {
+        ((int4 *) dst)[i] = ((const int4 *) src)[i];
+    }
+    for (size_t i = n16*16 + blockIdx.x*(size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x*blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+static bool ggml_backend_cuda_copy_from_host_mapped(ggml_backend_t backend, ggml_tensor * dst, size_t offset, const void * host_ptr, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_backend_buffer_t buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (buf == nullptr || buf->buft != ggml_backend_cuda_buffer_type(cuda_ctx->device) || offset + size > ggml_nbytes(dst)) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    void * src = nullptr;
+    if (cudaHostGetDevicePointer(&src, const_cast<void *>(host_ptr), 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int    threads = 256;
+    const size_t units   = (size + 15) / 16;
+    const int    blocks  = (int) std::min<size_t>(std::max<size_t>((units + threads - 1) / threads, 1), 32);
+    k_copy_from_host_mapped<<<blocks, threads, 0, cuda_ctx->stream()>>>((const char *) src, (char *) dst->data + offset, size);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_copy_from_host_mapped") == 0) {
+        return (void *)ggml_backend_cuda_copy_from_host_mapped;
+    }
     if (strcmp(name, "ggml_backend_cuda_stream_wait_u32") == 0) {
         return (void *)ggml_backend_cuda_stream_wait_u32;
     }
