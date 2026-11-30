@@ -3941,7 +3941,6 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-
     if (ggml_cuda_fusion_disabled()) {
         return 0;
     }
@@ -6444,10 +6443,133 @@ static bool ggml_backend_cuda_stream_write_u32(ggml_backend_t backend, void * ho
 #endif
 }
 
+// Kernel-side host handshakes, for a device that hands small inputs to a host thread and waits for
+// its answer inside a stream (the MoE cache's GPU-autonomous decode). Both work on device-mapped
+// pinned host memory and need no stream memory ops:
+//   ggml_backend_cuda_copy_to_host_mapped_set_u32: a kernel copies n device tensors into pinned host
+//     memory, then sets *flag = value (system-scope ordered after the data).
+//   ggml_backend_cuda_wait_u32_copy_from_host_mapped: a kernel spins until *flag >= value (flag may
+//     be null: no wait), then copies size bytes of pinned host memory into dst at offset.
+// They replace async memcpys + cuStreamWriteValue32 / cuStreamWaitValue32. MEASURED
+// (dev-tests/fold-bench.cu, RTX 5090, PCIe 3.0): those cost ~29 us of device time per round trip
+// between two graphs; these kernels ~19 us. The copy engine and the stream memop front end each add
+// a scheduling step; an SM already polling the flag reacts within one PCIe read.
+// Small, latency-critical transfers only (one block, SM loads/stores over PCIe). Return false if a
+// pointer is not device-mapped pinned memory; nothing is enqueued then.
+#define GGML_CUDA_HANDSHAKE_MAX 4
+struct ggml_cuda_handshake_out {
+    const char * src[GGML_CUDA_HANDSHAKE_MAX];
+    char       * dst[GGML_CUDA_HANDSHAKE_MAX];
+    size_t       size[GGML_CUDA_HANDSHAKE_MAX];
+    int          n;
+};
+
+static __device__ __forceinline__ void ggml_cuda_block_copy(const char * src, char * dst, size_t n, bool volatile_src) {
+    const size_t n16 = (((uintptr_t) src | (uintptr_t) dst) & 15) == 0 ? n / 16 : 0;
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+        ((int4 *) dst)[i] = volatile_src ? __ldcv((const int4 *) src + i) : ((const int4 *) src)[i];
+    }
+    for (size_t i = n16*16 + threadIdx.x; i < n; i += blockDim.x) {
+        dst[i] = volatile_src ? *((const volatile char *) src + i) : src[i];
+    }
+}
+
+static __global__ void k_copy_to_host_mapped_set_u32(const ggml_cuda_handshake_out p, uint32_t * flag, uint32_t value) {
+    for (int k = 0; k < p.n; ++k) {
+        ggml_cuda_block_copy(p.src[k], p.dst[k], p.size[k], false);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t *) flag = value;
+        __threadfence_system();
+    }
+}
+
+static __global__ void k_wait_u32_copy_from_host_mapped(const uint32_t * flag, uint32_t value, const char * src, char * dst, size_t n) {
+    if (flag != nullptr && threadIdx.x == 0) {
+        while (*(const volatile uint32_t *) flag < value) {
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    ggml_cuda_block_copy(src, dst, n, true);
+}
+
+static bool ggml_cuda_mapped_dptr(const void * host_ptr, void ** dptr) {
+    if (cudaHostGetDevicePointer(dptr, const_cast<void *>(host_ptr), 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+static int ggml_cuda_handshake_threads(size_t max_size) {
+    // one int4 per thread when it fits: every PCIe access of the block is in flight at once
+    const size_t units = (max_size + 15) / 16;
+    return (int) std::min<size_t>(1024, std::max<size_t>(32, (units + 31) / 32 * 32));
+}
+
+static bool ggml_backend_cuda_copy_to_host_mapped_set_u32(ggml_backend_t backend, int n, const ggml_tensor * const * srcs,
+        void * const * host_dsts, uint32_t * flag, uint32_t value) {
+    if (n < 0 || n > GGML_CUDA_HANDSHAKE_MAX) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_handshake_out p = {};
+    size_t max_size = 0;
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * t = srcs[k];
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (buf == nullptr || !ggml_backend_buft_is_cuda(buf->buft) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        void * d = nullptr;
+        if (!ggml_cuda_mapped_dptr(host_dsts[k], &d)) {
+            return false;
+        }
+        p.src[k]  = (const char *) t->data;
+        p.dst[k]  = (char *) d;
+        p.size[k] = ggml_nbytes(t);
+        max_size  = std::max(max_size, p.size[k]);
+    }
+    p.n = n;
+    void * dflag = nullptr;
+    if (!ggml_cuda_mapped_dptr(flag, &dflag)) {
+        return false;
+    }
+    k_copy_to_host_mapped_set_u32<<<1, ggml_cuda_handshake_threads(max_size), 0, cuda_ctx->stream()>>>(p, (uint32_t *) dflag, value);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool ggml_backend_cuda_wait_u32_copy_from_host_mapped(ggml_backend_t backend, const uint32_t * flag, uint32_t value,
+        ggml_tensor * dst, size_t offset, const void * host_src, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_backend_buffer_t buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (buf == nullptr || !ggml_backend_buft_is_cuda(buf->buft) || offset + size > ggml_nbytes(dst)) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    void * dsrc = nullptr, * dflag = nullptr;
+    if (!ggml_cuda_mapped_dptr(host_src, &dsrc) || (flag != nullptr && !ggml_cuda_mapped_dptr(flag, &dflag))) {
+        return false;
+    }
+    k_wait_u32_copy_from_host_mapped<<<1, ggml_cuda_handshake_threads(size), 0, cuda_ctx->stream()>>>(
+        (const uint32_t *) dflag, value, (const char *) dsrc, (char *) dst->data + offset, size);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_stream_wait_u32") == 0) {
         return (void *)ggml_backend_cuda_stream_wait_u32;
+    }
+    if (strcmp(name, "ggml_backend_cuda_copy_to_host_mapped_set_u32") == 0) {
+        return (void *)ggml_backend_cuda_copy_to_host_mapped_set_u32;
+    }
+    if (strcmp(name, "ggml_backend_cuda_wait_u32_copy_from_host_mapped") == 0) {
+        return (void *)ggml_backend_cuda_wait_u32_copy_from_host_mapped;
     }
     if (strcmp(name, "ggml_backend_cuda_stream_write_u32") == 0) {
         return (void *)ggml_backend_cuda_stream_write_u32;

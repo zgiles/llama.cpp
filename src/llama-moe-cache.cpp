@@ -1092,6 +1092,23 @@ struct llama_moe_cache::impl {
                     s_write = wr;
                 }
                 auton = ok;
+                const char * env_ks = getenv("GGML_MOE_CACHE_KERNEL_SYNC");
+                if (auton && (env_ks == nullptr || atoi(env_ks) != 0)) {
+                    bool kok = true;
+                    for (const device & d : devices) {
+                        ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                        k_out_t ko = reg ? (k_out_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_to_host_mapped_set_u32")    : nullptr;
+                        k_in_t  ki = reg ? (k_in_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_wait_u32_copy_from_host_mapped") : nullptr;
+                        kok = kok && ko != nullptr && ki != nullptr;
+                        k_out = ko;
+                        k_in  = ki;
+                    }
+                    if (!kok) {
+                        k_out = nullptr;
+                        k_in  = nullptr;
+                    }
+                }
             }
             if (auton) {
                 // GGML_MOE_CACHE_SIDE_UPLOAD (default 1): admission uploads on a second stream
@@ -1138,9 +1155,11 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("%s: async CPU-miss mode: admission uploads %s\n", __func__, side_up ?
                     "on a side stream, visible one token later (GGML_MOE_CACHE_SIDE_UPLOAD=0 to disable)" : "on the compute stream");
             }
-            LLAMA_LOG_INFO("%s: async CPU-miss mode: %s\n", __func__, auton ?
+            LLAMA_LOG_INFO("%s: async CPU-miss mode: %s%s\n", __func__, auton ?
                 "GPU-autonomous decode (device-side waits on pool flags, cache planning one token behind)" :
-                "graph thread syncs per layer (GGML_MOE_CPU_AUTONOMOUS=0 or no stream memory ops)");
+                "graph thread syncs per layer (GGML_MOE_CPU_AUTONOMOUS=0 or no stream memory ops)",
+                !auton ? "" : k_out ? ", handshakes as kernels (GGML_MOE_CACHE_KERNEL_SYNC=0: memcpys + stream memory ops)" :
+                                      ", handshakes as memcpys + stream memory ops");
             LLAMA_LOG_INFO("%s: async CPU-miss mode: %d spinning threads (spin %.1f ms)%s%s\n", __func__,
                 pool_threads, pool_spin_ns/1e6, pool_cpus.empty() ? "" : ", pinned to GGML_MOE_CPU_CPUS=",
                 pool_cpus.empty() ? "" : getenv("GGML_MOE_CPU_CPUS"));
@@ -1354,6 +1373,15 @@ struct llama_moe_cache::impl {
     bool           auton   = false;
     stream_wait_t  s_wait  = nullptr;
     stream_write_t s_write = nullptr;
+    // kernel-side handshakes (GGML_MOE_CACHE_KERNEL_SYNC, default 1): the inputs + flag_in, the
+    // view, and the wait for flag_out + the result are each ONE small kernel on mapped pinned memory
+    // instead of copy-engine memcpys and stream memory ops. MEASURED: dev-tests/fold-bench.cu and the
+    // commit message; the memops are what makes the per-layer round trip slow, not the graph splits.
+    typedef bool (*k_out_t)(ggml_backend_t, int, const ggml_tensor * const *, void * const *, uint32_t *, uint32_t);
+    typedef bool (*k_in_t) (ggml_backend_t, const uint32_t *, uint32_t, ggml_tensor *, size_t, const void *, size_t);
+    k_out_t k_out = nullptr;
+    k_in_t  k_in  = nullptr;
+    std::atomic<uint64_t> au_kfallback{0};
     struct au_layer {
         float    * x        = nullptr;  // [n_embd]   pinned, written by the device
         float    * w        = nullptr;  // [n_expert_used]
@@ -1509,13 +1537,20 @@ struct llama_moe_cache::impl {
 
         // this step's inputs to pinned memory, then the flag the pool waits for
         const uint32_t seq = ++au_seq == 0 ? ++au_seq : au_seq;
-        ggml_backend_tensor_get_async(backend, sel,  a.ids, 0, ggml_nbytes(sel));
-        ggml_backend_tensor_get_async(backend, l.ax, a.x,   0, ggml_nbytes(l.ax));
-        ggml_backend_tensor_get_async(backend, l.aw, a.w,   0, ggml_nbytes(l.aw));
-        if (!s_write(backend, a.flag_in, seq)) {
-            ggml_backend_synchronize(backend);
-            __atomic_store_n(a.flag_in, seq, __ATOMIC_RELEASE);
-            au_fallback.fetch_add(1, std::memory_order_relaxed);
+        const ggml_tensor * k_srcs[3] = { sel, l.ax, l.aw };
+        void * const        k_dsts[3] = { a.ids, a.x, a.w };
+        if (k_out == nullptr || !k_out(backend, 3, k_srcs, k_dsts, a.flag_in, seq)) {
+            if (k_out != nullptr) {
+                au_kfallback.fetch_add(1, std::memory_order_relaxed);
+            }
+            ggml_backend_tensor_get_async(backend, sel,  a.ids, 0, ggml_nbytes(sel));
+            ggml_backend_tensor_get_async(backend, l.ax, a.x,   0, ggml_nbytes(l.ax));
+            ggml_backend_tensor_get_async(backend, l.aw, a.w,   0, ggml_nbytes(l.aw));
+            if (!s_write(backend, a.flag_in, seq)) {
+                ggml_backend_synchronize(backend);
+                __atomic_store_n(a.flag_in, seq, __ATOMIC_RELEASE);
+                au_fallback.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         a.seq  = seq;
         a.task = pool->post_deferred(a.flag_in, a.flag_out, seq, &setup_task_cb, this, il);
@@ -1537,7 +1572,12 @@ struct llama_moe_cache::impl {
             au_fill_n++;
         }
 
-        ggml_backend_tensor_set_async(backend, dst, a.view, 0, ggml_nbytes(src));
+        if (k_in == nullptr || !k_in(backend, nullptr, 0, dst, 0, a.view, ggml_nbytes(src))) {
+            if (k_in != nullptr) {
+                au_kfallback.fetch_add(1, std::memory_order_relaxed);
+            }
+            ggml_backend_tensor_set_async(backend, dst, a.view, 0, ggml_nbytes(src));
+        }
 
         a.pending   = true;
         l.out_ready = true;
@@ -1580,6 +1620,12 @@ struct llama_moe_cache::impl {
             // autonomous: the device waits for the pool's flag; the host goes on
             au_layer & a = au[il];
             l.out_ready = false;
+            if (k_in != nullptr && k_in(backend, a.flag_out, a.seq, dst, 0, src->data, ggml_nbytes(src))) {
+                return true;  // one kernel: wait for flag_out, then fetch the result
+            }
+            if (k_in != nullptr) {
+                au_kfallback.fetch_add(1, std::memory_order_relaxed);
+            }
             if (!s_wait(backend, a.flag_out, a.seq)) {
                 pool->wait(a.task);
                 au_fallback.fetch_add(1, std::memory_order_relaxed);
@@ -1942,8 +1988,8 @@ struct llama_moe_cache::impl {
             }
         }
         if (auton && ast.steps > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: autonomous decode: %zu steps, %zu jobs, %.2f misses/job, %zu host-side fallbacks, %zu admission uploads taking %.1f us each on the graph thread\n",
-                ast.steps, au_jobs.load(), au_jobs.load() ? (double) au_misses.load()/au_jobs.load() : 0.0, au_fallback.load(),
+            LLAMA_LOG_INFO("llama_moe_cache: autonomous decode: %zu steps, %zu jobs, %.2f misses/job, %zu host-side fallbacks, %zu kernel-handshake fallbacks, %zu admission uploads taking %.1f us each on the graph thread\n",
+                ast.steps, au_jobs.load(), au_jobs.load() ? (double) au_misses.load()/au_jobs.load() : 0.0, au_fallback.load(), au_kfallback.load(),
                 au_fill_n, au_fill_n ? au_fill_ns/1e3/au_fill_n : 0.0);
             if (pool && pool->d_n.load() > 0) {
                 const double n = (double) pool->d_n.load();
