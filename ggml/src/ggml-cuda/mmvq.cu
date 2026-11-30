@@ -1452,6 +1452,66 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+
+// Reuse of quantized mat-vec inputs, see ggml_backend_cuda_context::q8_1_reuse. Only on the main
+// stream (so every reader and writer of a slot is ordered) and for decode-sized inputs.
+// GGML_CUDA_Q8_1_REUSE=0 disables it.
+static bool ggml_cuda_q8_1_reuse_enabled(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_Q8_1_REUSE"); return e == nullptr || atoi(e) != 0; }();
+    return on && ctx.curr_stream_no == 0 && src1->type == GGML_TYPE_F32 && src1->data != nullptr;
+}
+
+static bool ggml_cuda_q8_1_reuse_match(const ggml_backend_cuda_context::q8_1_reuse_entry & e, const ggml_tensor * src1) {
+    if (!e.valid || e.data != (const char *) src1->data) {
+        return false;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (e.ne[k] != src1->ne[k] || e.nb[k] != src1->nb[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char * ggml_cuda_q8_1_reuse_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    if (!ggml_cuda_q8_1_reuse_enabled(ctx, src1) || ctx.q8_1_reuse_buf == nullptr) {
+        return nullptr;
+    }
+    for (int k = 0; k < ggml_backend_cuda_context::Q8_1_REUSE_SLOTS; ++k) {
+        if (ggml_cuda_q8_1_reuse_match(ctx.q8_1_reuse[k], src1)) {
+            ctx.q8_1_reuse_hits++;
+            return ctx.q8_1_reuse_buf + k*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE;
+        }
+    }
+    return nullptr;
+}
+
+// the slot to quantize src1 into, recorded as holding it; nullptr: use a pool buffer, no reuse
+static char * ggml_cuda_q8_1_reuse_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t size) {
+    if (!ggml_cuda_q8_1_reuse_enabled(ctx, src1) || size > ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE) {
+        return nullptr;
+    }
+    if (ctx.q8_1_reuse_buf == nullptr) {
+        if (cudaMalloc(&ctx.q8_1_reuse_buf, ggml_backend_cuda_context::Q8_1_REUSE_SLOTS*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.q8_1_reuse_buf = nullptr;
+            return nullptr;
+        }
+    }
+    ctx.q8_1_reuse_misses++;
+    const int k = ctx.q8_1_reuse_next;
+    ctx.q8_1_reuse_next = (k + 1) % ggml_backend_cuda_context::Q8_1_REUSE_SLOTS;
+    ggml_backend_cuda_context::q8_1_reuse_entry & e = ctx.q8_1_reuse[k];
+    e.data   = (const char *) src1->data;
+    e.extent = ggml_nbytes(src1);
+    for (int j = 0; j < 4; ++j) {
+        e.ne[j] = src1->ne[j];
+        e.nb[j] = src1->nb[j];
+    }
+    e.valid = true;
+    return ctx.q8_1_reuse_buf + k*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1549,12 +1609,19 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t  q8_1_size   = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    const char * src1_q = ggml_cuda_q8_1_reuse_find(ctx, src1);
+    if (src1_q == nullptr) {
+        char * dst_q = ggml_cuda_q8_1_reuse_claim(ctx, src1, q8_1_size);
+        if (dst_q == nullptr) {
+            dst_q = src1_q8_1.alloc(q8_1_size);
+        }
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1_d, nullptr, dst_q, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        src1_q = dst_q;
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1580,7 +1647,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

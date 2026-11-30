@@ -1464,6 +1464,43 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // Reuse of quantized mat-vec inputs (ggml_cuda_mul_mat_vec_q): a graph often feeds the same
+    // activation to several mat-vecs (q/k/v, router + shared expert, ...), and each quantized it to
+    // q8_1 again. The last few q8_1 copies are kept in a dedicated buffer (not the pool, whose memory
+    // other ops reuse) and found again by the exact src1 view. An entry dies when its graph
+    // evaluation ends or when any node writes memory it was quantized from.
+    struct q8_1_reuse_entry {
+        const char * data   = nullptr;
+        size_t       extent = 0;
+        int64_t      ne[4]  = {};
+        size_t       nb[4]  = {};
+        bool         valid  = false;
+    };
+    static constexpr int    Q8_1_REUSE_SLOTS     = 4;
+    static constexpr size_t Q8_1_REUSE_SLOT_SIZE = 256*1024;
+    q8_1_reuse_entry q8_1_reuse[Q8_1_REUSE_SLOTS];
+    int    q8_1_reuse_next = 0;
+    char * q8_1_reuse_buf  = nullptr;
+    size_t q8_1_reuse_hits = 0, q8_1_reuse_misses = 0;
+
+    void q8_1_reuse_invalidate_all() {
+        for (q8_1_reuse_entry & e : q8_1_reuse) {
+            e.valid = false;
+        }
+    }
+    void q8_1_reuse_invalidate(const ggml_tensor * t) {
+        if (t->data == nullptr) {
+            return;
+        }
+        const char * b = (const char *) t->data;
+        const char * e = b + ggml_nbytes(t);
+        for (q8_1_reuse_entry & r : q8_1_reuse) {
+            if (r.valid && b < r.data + r.extent && r.data < e) {
+                r.valid = false;
+            }
+        }
+    }
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
