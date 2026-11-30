@@ -870,17 +870,83 @@ static void ggml_cuda_mmvq_switch_type(
 #undef CASE
 }
 
+// Reuse of quantized mat-vec inputs, see ggml_backend_cuda_context::q8_1_reuse. Only on the main
+// stream (so every reader and writer of a slot is ordered) and for decode-sized inputs.
+// GGML_CUDA_Q8_1_REUSE=0 disables it.
+static bool ggml_cuda_q8_1_reuse_enabled(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_Q8_1_REUSE"); return e == nullptr || atoi(e) != 0; }();
+    return on && ctx.curr_stream_no == 0 && src1->type == GGML_TYPE_F32 && src1->data != nullptr;
+}
+
+static bool ggml_cuda_q8_1_reuse_match(const ggml_backend_cuda_context::q8_1_reuse_entry & e, const ggml_tensor * src1) {
+    if (!e.valid || e.data != (const char *) src1->data) {
+        return false;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (e.ne[k] != src1->ne[k] || e.nb[k] != src1->nb[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char * ggml_cuda_q8_1_reuse_find(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    if (!ggml_cuda_q8_1_reuse_enabled(ctx, src1) || ctx.q8_1_reuse_buf == nullptr) {
+        return nullptr;
+    }
+    for (int k = 0; k < ggml_backend_cuda_context::Q8_1_REUSE_SLOTS; ++k) {
+        if (ggml_cuda_q8_1_reuse_match(ctx.q8_1_reuse[k], src1)) {
+            ctx.q8_1_reuse_hits++;
+            return ctx.q8_1_reuse_buf + k*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE;
+        }
+    }
+    return nullptr;
+}
+
+// the slot to quantize src1 into, recorded as holding it; nullptr: use a pool buffer, no reuse
+static char * ggml_cuda_q8_1_reuse_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t size) {
+    if (!ggml_cuda_q8_1_reuse_enabled(ctx, src1) || size > ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE) {
+        return nullptr;
+    }
+    if (ctx.q8_1_reuse_buf == nullptr) {
+        if (cudaMalloc(&ctx.q8_1_reuse_buf, ggml_backend_cuda_context::Q8_1_REUSE_SLOTS*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx.q8_1_reuse_buf = nullptr;
+            return nullptr;
+        }
+    }
+    ctx.q8_1_reuse_misses++;
+    const int k = ctx.q8_1_reuse_next;
+    ctx.q8_1_reuse_next = (k + 1) % ggml_backend_cuda_context::Q8_1_REUSE_SLOTS;
+    ggml_backend_cuda_context::q8_1_reuse_entry & e = ctx.q8_1_reuse[k];
+    e.data   = (const char *) src1->data;
+    e.extent = ggml_nbytes(src1);
+    for (int j = 0; j < 4; ++j) {
+        e.ne[j] = src1->ne[j];
+        e.nb[j] = src1->nb[j];
+    }
+    e.valid = true;
+    return ctx.q8_1_reuse_buf + k*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE;
+}
+
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * ggml_cuda_mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
         return src1_q8_1_d;
     }
+    if (const char * reused = ggml_cuda_q8_1_reuse_find(ctx, src1)) {
+        return reused;
+    }
     const size_t  ts_src1     = ggml_type_size(src1->type);
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-    src1_q8_1.alloc(src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), src1->ne[0], src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
+    const size_t  q8_1_size   = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    char * dst_q = ggml_cuda_q8_1_reuse_claim(ctx, src1, q8_1_size);
+    if (dst_q == nullptr) {
+        dst_q = src1_q8_1.alloc(q8_1_size);
+    }
+    quantize_row_q8_1_cuda(src1->data, src1->type, dst_q, src1->ne[0], src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
         ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
-    return src1_q8_1.get();
+    return dst_q;
 }
 
 // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
