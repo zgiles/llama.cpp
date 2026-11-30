@@ -2412,6 +2412,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (slots == nullptr) {
         cpu_out = nullptr;
     }
+    if (slots != nullptr) {
+        // The cached experts are views of the cache's banks. Put them in the graph NOW: built lazily as
+        // sources of the matmuls, the up bank's view lands between the gate and up MUL_MAT_IDs, and
+        // ggml-cuda only fuses gate + up + GLU into one mat-vec when those three nodes are adjacent.
+        // MEASURED (Nsight, decode): unfused that is 2 quantize + 2 mat-vec + 1 GLU kernel per layer.
+        for (ggml_tensor * w : { gate_exps, up_exps, gate_up_exps, down_exps }) {
+            if (ggml_tensor * bank = w ? moe_cache->get_experts(w) : nullptr) {
+                ggml_build_forward_expand(gf, bank);
+            }
+        }
+    }
     if (cpu_out != nullptr) {
         // the slot map's copy callback reads these back; both are computed before the lookup split
         moe_cache->arm_cpu_async(il, cur, weights, up_exps, gate_exps, down_exps);
