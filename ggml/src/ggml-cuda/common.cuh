@@ -1481,7 +1481,23 @@ struct ggml_backend_cuda_context {
     q8_1_reuse_entry q8_1_reuse[Q8_1_REUSE_SLOTS];
     int    q8_1_reuse_next = 0;
     char * q8_1_reuse_buf  = nullptr;
-    size_t q8_1_reuse_hits = 0, q8_1_reuse_misses = 0;
+    size_t q8_1_reuse_hits = 0, q8_1_reuse_misses = 0, q8_1_reuse_produced = 0;
+
+    // producer-side quantization (q8-1-produce.cuh): the graph and node being evaluated, and the slot a
+    // producer claimed; it becomes valid only after the producer node ran and its own output was invalidated
+    const ggml_cgraph * q8_1_graph = nullptr;
+    int  q8_1_node            = -1;
+    int  q8_1_pending         = -1;
+    bool q8_1_pending_written = false;
+
+    void q8_1_reuse_commit() {
+        if (q8_1_pending >= 0 && q8_1_pending_written) {
+            q8_1_reuse[q8_1_pending].valid = true;
+            q8_1_reuse_produced++;
+        }
+        q8_1_pending         = -1;
+        q8_1_pending_written = false;
+    }
 
     void q8_1_reuse_invalidate_all() {
         for (q8_1_reuse_entry & e : q8_1_reuse) {

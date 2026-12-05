@@ -33,6 +33,7 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/q8-1-produce.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -749,8 +750,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
     if (q8_1_reuse_buf != nullptr) {
-        GGML_LOG_INFO("%s: %s: quantized mat-vec inputs reused %zu times, quantized %zu times (captured CUDA graphs replay these)\n",
-            __func__, name.c_str(), q8_1_reuse_hits, q8_1_reuse_misses);
+        GGML_LOG_INFO("%s: %s: quantized mat-vec inputs reused %zu times, quantized %zu times, %zu by their producer (captured CUDA graphs replay these)\n",
+            __func__, name.c_str(), q8_1_reuse_hits, q8_1_reuse_misses, q8_1_reuse_produced);
         CUDA_CHECK(cudaFree(q8_1_reuse_buf));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
@@ -1999,6 +2000,41 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     return use_mul_mat_vec_q;
+}
+
+// see q8-1-produce.cuh
+block_q8_1 * ggml_cuda_q8_1_produce_begin(ggml_backend_cuda_context & ctx, const ggml_tensor * out) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_Q8_1_PRODUCE"); return e == nullptr || atoi(e) != 0; }();
+    const ggml_cgraph * g = ctx.q8_1_graph;
+    if (!on || g == nullptr || ctx.q8_1_pending >= 0 || ctx.curr_stream_no != 0 ||
+            out->type != GGML_TYPE_F32 || out->data == nullptr || !ggml_is_contiguous(out)) {
+        return nullptr;
+    }
+    const int64_t n = ggml_nelements(out);
+    if (n % QK8_1 != 0) {
+        return nullptr;
+    }
+    // the nearest later mat-vec that takes all of `out` as one row; its q8_1 copy is then indexed like `out`
+    const int end = std::min(g->n_nodes, ctx.q8_1_node + 1 + 64);
+    for (int j = ctx.q8_1_node + 1; j < end; ++j) {
+        const ggml_tensor * c = g->nodes[j];
+        if ((c->op != GGML_OP_MUL_MAT && c->op != GGML_OP_MUL_MAT_ID) || (c->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        const ggml_tensor * s1 = c->src[1];
+        if (s1->data != out->data || s1->type != GGML_TYPE_F32 || s1->ne[0] != n || ggml_nelements(s1) != n ||
+                s1->nb[0] != sizeof(float) || !ggml_cuda_should_fuse_mul_mat_vec_q(c)) {
+            continue;
+        }
+        const size_t size = GGML_PAD(n, MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1);
+        return (block_q8_1 *) ggml_cuda_q8_1_reuse_claim_pending(ctx, s1, size);
+    }
+    return nullptr;
+}
+
+void ggml_cuda_q8_1_produced(ggml_backend_cuda_context & ctx) {
+    GGML_ASSERT(ctx.q8_1_pending >= 0);
+    ctx.q8_1_pending_written = true;
 }
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
@@ -4861,6 +4897,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             // quantized mat-vec inputs are reused only within one evaluation (see q8_1_reuse)
             cuda_ctx->q8_1_reuse_invalidate_all();
+            cuda_ctx->q8_1_graph = cgraph;
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -4913,12 +4950,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cuda_ctx->q8_1_node = i;
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
                     for (int k = i; k <= i + nodes_to_skip; ++k) {
                         cuda_ctx->q8_1_reuse_invalidate(cgraph->nodes[k]);
                     }
+                    cuda_ctx->q8_1_reuse_commit();
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -4951,11 +4990,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
                 cuda_ctx->q8_1_reuse_invalidate(node);
+                cuda_ctx->q8_1_reuse_commit();
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
             }
+            cuda_ctx->q8_1_graph = nullptr;
         }
 
 #ifdef USE_CUDA_GRAPH

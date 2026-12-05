@@ -1512,6 +1512,18 @@ static char * ggml_cuda_q8_1_reuse_claim(ggml_backend_cuda_context & ctx, const 
     return ctx.q8_1_reuse_buf + k*ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE;
 }
 
+// a slot for a producer op to write src1's q8_1 copy into (see q8-1-produce.cuh); not valid until committed
+char * ggml_cuda_q8_1_reuse_claim_pending(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, size_t size) {
+    GGML_ASSERT(ctx.q8_1_pending < 0);
+    char * slot = ggml_cuda_q8_1_reuse_claim(ctx, src1, size);
+    if (slot != nullptr) {
+        ctx.q8_1_reuse_misses--;
+        ctx.q8_1_pending = (int) ((slot - ctx.q8_1_reuse_buf) / ggml_backend_cuda_context::Q8_1_REUSE_SLOT_SIZE);
+        ctx.q8_1_reuse[ctx.q8_1_pending].valid = false;
+    }
+    return slot;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
