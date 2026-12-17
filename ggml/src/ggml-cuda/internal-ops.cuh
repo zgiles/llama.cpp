@@ -34,6 +34,18 @@ struct ggml_cuda_internal_async {
     std::atomic<host_request *>                     pending{nullptr};
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
 
+    // async host calls (see ggml_internal_host_call): the store kernel numbers each call in a device counter of its host memory and writes
+    // that number to the host memory; a thread of the backend that spins on these numbers calls the function and writes the number back,
+    // and a kernel before the add waits for it. The thread that queues the graph never waits, and the calls can be in CUDA graphs
+    struct host_server;
+    struct async_host {
+        char    * host = nullptr;    // host memory of the calls
+        int32_t * seq  = nullptr;    // device counter of the calls
+    };
+    std::vector<async_host>      async_hosts;
+    std::unique_ptr<host_server> server;
+
+    ggml_cuda_internal_async();
     ~ggml_cuda_internal_async();
 };
 
@@ -48,3 +60,6 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// pinned host memory in [ptr, ptr + size) is about to be freed: the threads of the async host calls stop reading it
+void ggml_cuda_internal_async_host_free(const void * ptr, size_t size);

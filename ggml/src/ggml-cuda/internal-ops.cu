@@ -4,8 +4,17 @@
 #include "top-k-mask.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <mutex>
 #include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -826,6 +835,234 @@ static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
     return host == nullptr || ((uintptr_t) host % 64 == 0 && ggml_cuda_internal_host_mapped(host) && ggml_cuda_internal_address(op, 1) != nullptr);
 }
 
+
+// async host calls: the header of the host memory, before the arguments at CUDA_HOST_CALL_ARGS
+#define CUDA_HOST_ASYNC_FN   8  // void (*)(void *), written by the store kernel
+#define CUDA_HOST_ASYNC_USER 16 // its argument
+#define CUDA_HOST_ASYNC_IN   32 // uint32: number of the last call whose arguments are in the host memory
+#define CUDA_HOST_ASYNC_OUT  48 // uint32: number of the last call whose function has returned
+
+static_assert(CUDA_HOST_ASYNC_OUT + 4 <= CUDA_HOST_CALL_ARGS, "the header of an async host call overlaps its arguments");
+
+// one block: the arguments as host_call_store, then the number of the call and, if there is nothing to do, also the result
+static __global__ void host_call_store_async(const host_call_args args, char * host_ptr, int32_t * dst_ptr, int32_t * seq_ptr,
+        const int64_t fn, const int64_t user) {
+    char    * GGML_CUDA_RESTRICT host = host_ptr;
+    int32_t * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    __shared__ int count;
+    if (threadIdx.x == 0) {
+        count = 0;
+    }
+    __syncthreads();
+
+    const int32_t * cond = (const int32_t *) args.data[0];
+    int n = 0;
+    for (int64_t i = threadIdx.x; i < args.size[0]/4; i += blockDim.x) {
+        n += cond[i] >= 0;
+    }
+    if (n > 0) {
+        atomicAdd(&count, n);
+    }
+    __syncthreads();
+
+    if (count > 0) {
+        int64_t offset = CUDA_HOST_CALL_ARGS;
+        for (int a = 0; a < args.n; ++a) {
+            const char * s = args.data[a];
+            char       * d = host + offset;
+            if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) args.size[a]) & 15) == 0) {
+                for (int64_t i = threadIdx.x; i < args.size[a]/16; i += blockDim.x) {
+                    ((int4 *) d)[i] = ((const int4 *) s)[i];
+                }
+            } else {
+                for (int64_t i = threadIdx.x; i < args.size[a]; i += blockDim.x) {
+                    d[i] = s[i];
+                }
+            }
+            offset += (args.size[a] + 63) & ~(int64_t) 63;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const uint32_t seq = (uint32_t) seq_ptr[0] + 1;
+        seq_ptr[0]         = (int32_t) seq;
+        dst[0]             = count;
+        *(int32_t *) host  = count;
+        *(int64_t *) (host + CUDA_HOST_ASYNC_FN)   = fn;
+        *(int64_t *) (host + CUDA_HOST_ASYNC_USER) = user;
+        if (count == 0) {
+            *(volatile uint32_t *) (host + CUDA_HOST_ASYNC_OUT) = seq;
+        }
+        // the host reads the arguments after it sees the number
+        __threadfence_system();
+        *(volatile uint32_t *) (host + CUDA_HOST_ASYNC_IN) = seq;
+        __threadfence_system();
+    }
+}
+
+// one thread: wait until the function of the last call of this host memory has returned
+static __global__ void host_call_wait_async(const char * host_ptr, const int32_t * seq_ptr) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const uint32_t seq = (uint32_t) seq_ptr[0];
+    const volatile uint32_t * out = (const volatile uint32_t *) (host_ptr + CUDA_HOST_ASYNC_OUT);
+    while ((int32_t) (*out - seq) < 0) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+        __nanosleep(100);
+#endif
+    }
+    __threadfence_system();
+}
+
+// the thread that calls the functions of the async host calls of a context
+struct ggml_cuda_internal_async::host_server {
+    struct watch {
+        char   * host;
+        uint32_t served;
+    };
+    std::mutex          mtx;
+    std::vector<watch>  watches;    // guarded by mtx
+    std::atomic<int>    version{0}; // of watches
+    std::atomic<int>    seen{-1};   // the version the thread works with
+    std::atomic<bool>   stop{false};
+    std::thread         thread;
+
+    static std::mutex                  & all_mtx() { static std::mutex m; return m; }
+    static std::vector<host_server *>  & all()     { static std::vector<host_server *> v; return v; }
+
+    host_server() {
+        {
+            std::lock_guard<std::mutex> lock(all_mtx());
+            all().push_back(this);
+        }
+        thread = std::thread([this] { run(); });
+#if defined(__linux__)
+        if (const char * env = getenv("GGML_CUDA_HOST_CALL_CPU"); env != nullptr && *env != '\0') {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(atoi(env), &set);
+            pthread_setaffinity_np(thread.native_handle(), sizeof(set), &set);
+        }
+#endif
+    }
+
+    ~host_server() {
+        {
+            std::lock_guard<std::mutex> lock(all_mtx());
+            all().erase(std::find(all().begin(), all().end(), this));
+        }
+        stop.store(true);
+        thread.join();
+    }
+
+    // host memory in [ptr, ptr + size) is freed: forget its calls, and return only once the thread no longer reads it
+    void forget(const char * ptr, size_t size) {
+        int v;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            const size_t n = watches.size();
+            watches.erase(std::remove_if(watches.begin(), watches.end(), [&](const watch & w) {
+                return w.host >= ptr && w.host < ptr + size;
+            }), watches.end());
+            if (watches.size() == n) {
+                return;
+            }
+            v = version.fetch_add(1) + 1;
+        }
+        while (seen.load() < v && !stop.load()) {
+            std::this_thread::yield();
+        }
+    }
+
+    void add(char * host) {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const watch & w : watches) {
+            if (w.host == host) {
+                return;
+            }
+        }
+        watches.push_back({ host, *(volatile uint32_t *) (host + CUDA_HOST_ASYNC_IN) });
+        version.fetch_add(1);
+    }
+
+    void run() {
+        // spin while calls come, sleep a little after 3 ms without one
+        auto last = std::chrono::steady_clock::now();
+        std::vector<watch> local;
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (version.load(std::memory_order_acquire) != seen.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> lock(mtx);
+                // keep the numbers served so far
+                for (watch & w : watches) {
+                    for (const watch & l : local) {
+                        if (l.host == w.host) {
+                            w.served = l.served;
+                        }
+                    }
+                }
+                local = watches;
+                seen.store(version.load());
+            }
+            bool any = false;
+            for (watch & w : local) {
+                const uint32_t in = *(volatile uint32_t *) (w.host + CUDA_HOST_ASYNC_IN);
+                if (in == w.served) {
+                    continue;
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (*(volatile int32_t *) w.host != 0) {
+                    void (*fn)(void *) = (void (*)(void *)) (intptr_t) *(volatile int64_t *) (w.host + CUDA_HOST_ASYNC_FN);
+                    void * user        = (void *) (intptr_t) *(volatile int64_t *) (w.host + CUDA_HOST_ASYNC_USER);
+                    fn(user);
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile uint32_t *) (w.host + CUDA_HOST_ASYNC_OUT) = in;
+                w.served = in;
+                any = true;
+            }
+            if (any) {
+                last = std::chrono::steady_clock::now();
+                continue;
+            }
+            host_call_relax();
+            static thread_local int spins = 0;
+            if (++spins % 4096 == 0 && std::chrono::steady_clock::now() - last > std::chrono::milliseconds(3)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        }
+    }
+};
+
+void ggml_cuda_internal_async_host_free(const void * ptr, size_t size) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_internal_async::host_server::all_mtx());
+    for (auto * srv : ggml_cuda_internal_async::host_server::all()) {
+        srv->forget((const char *) ptr, size);
+    }
+}
+
+static ggml_cuda_internal_async::async_host & host_call_async_host(ggml_cuda_internal_async & as, char * host) {
+    for (auto & h : as.async_hosts) {
+        if (h.host == host) {
+            return h;
+        }
+    }
+    ggml_cuda_internal_async::async_host h;
+    h.host = host;
+    CUDA_CHECK(cudaMalloc(&h.seq, sizeof(int32_t)));
+    // the counter starts at the number the host memory has, e.g. 0 for new memory
+    const int32_t init = (int32_t) *(volatile uint32_t *) (host + CUDA_HOST_ASYNC_IN);
+    CUDA_CHECK(cudaMemcpy(h.seq, &init, sizeof(init), cudaMemcpyHostToDevice));
+    *(volatile uint32_t *) (host + CUDA_HOST_ASYNC_OUT) = (uint32_t) init;
+    if (!as.server) {
+        as.server = std::make_unique<ggml_cuda_internal_async::host_server>();
+    }
+    as.server->add(host);
+    as.async_hosts.push_back(h);
+    return as.async_hosts.back();
+}
+
 static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
 
@@ -837,6 +1074,15 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     }
     char * host = (char *) ggml_cuda_internal_address(dst, 0);
     GGML_ASSERT(host != nullptr);
+
+    if (dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] != 0) {
+        // async: on the stream of the graph, the server thread calls the function (see host_call_wait_async)
+        ggml_cuda_internal_async::async_host & h = host_call_async_host(as, host);
+        host_call_store_async<<<1, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>(args, host, (int32_t *) dst->data, h.seq,
+            (int64_t) (intptr_t) ggml_cuda_internal_address(dst, 1), (int64_t) (intptr_t) ggml_cuda_internal_address(dst, 2));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     // the request of the call, also for the graphs that capture it
     void (*fn)(void *) = (void (*)(void *)) ggml_cuda_internal_address(dst, 1);
@@ -945,6 +1191,13 @@ static void ggml_cuda_internal_host_add(ggml_backend_cuda_context & ctx, ggml_te
     const float       * host   = (const float *) ggml_cuda_internal_address(dst, 0);
     GGML_ASSERT(host != nullptr);
 
+    // async: the header of the host memory of the call
+    if (char * header = (char *) ggml_cuda_internal_address(dst, 1); header != nullptr) {
+        ggml_cuda_internal_async::async_host & h = host_call_async_host(*ctx.internal_async, header);
+        const ggml_cuda_kernel_launch_params wait_params(dim3(1), dim3(1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(host_call_wait_async, wait_params, (const char *) header, (const int32_t *) h.seq);
+    }
+
     const bool    vec4 = dst->ne[0] % 4 == 0 && (((uintptr_t) dst->data | (uintptr_t) host) & 15) == 0;
     const int64_t n    = vec4 ? dst->ne[0]/4 : dst->ne[0];
 
@@ -970,9 +1223,20 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
     }
     return false;
 }
+#else
+struct ggml_cuda_internal_async::host_server {};
+void ggml_cuda_internal_async_host_free(const void * ptr, size_t size) {
+    GGML_UNUSED_VARS(ptr, size);
+}
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+ggml_cuda_internal_async::ggml_cuda_internal_async() = default;
+
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    server.reset();
+    for (auto & h : async_hosts) {
+        CUDA_CHECK(cudaFree(h.seq));
+    }
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
     }

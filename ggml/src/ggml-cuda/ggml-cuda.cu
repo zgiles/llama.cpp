@@ -1914,6 +1914,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cuda_internal_async_host_free(buffer->context, buffer->size);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
