@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-cpu-pool.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -1234,6 +1235,7 @@ struct llama_moe_cache::impl {
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
+
     int32_t  n_zero    = 0; // zero slots per group
 
     size_t host_size = 0; // host RAM tier between the device cache and the model files
@@ -1250,6 +1252,9 @@ struct llama_moe_cache::impl {
             ggml_cgraph * graph = nullptr;
             int64_t n_ids    = 0;
             int64_t n_result = 0;
+            int32_t il       = -1;
+            int64_t n_used   = 0; // selected experts per token
+            int64_t n_in     = 0; // input row of a token
         };
 
         bool    ok = false;
@@ -1278,6 +1283,15 @@ struct llama_moe_cache::impl {
 
         std::atomic<size_t> n_cpu{0}; // misses computed since the last download
         std::atomic<bool>   failed{false};
+
+        // GGML_MOE_CPU_THREADS: a pool of pinned, spinning threads serves the parts instead of the ggml CPU graph
+        // (see moe_cpu::moe_cpu_server); each layer is checked against the graph on its first call
+        std::unique_ptr<moe_cpu::moe_cpu_server> srv;
+        std::vector<int8_t> srv_ok; // per layer: 0 not checked yet, 1 served by the pool, -1 by the graph
+
+        // async host calls: a thread of the device backend calls serve(), and the device waits for it, so the thread that queues the
+        // graph never waits for the CPU share (LLAMA_MOE_CACHE_HOST_ASYNC, default on with the pool)
+        bool async = false;
     } hp;
 
     std::unique_ptr<moe_cache_reader> reader;
@@ -1749,6 +1763,16 @@ struct llama_moe_cache::impl {
         if (in_graph && n_zero > 0) {
             in_graph = init_host_part(no_alloc);
         }
+        if (in_graph && hp.ok && !no_alloc && moe_cpu::moe_cpu_server::threads_from_env() > 0) {
+            init_cpu_pool(model);
+        }
+        if (in_graph && hp.ok && !no_alloc) {
+            const char * env = getenv("LLAMA_MOE_CACHE_HOST_ASYNC");
+            hp.async = env != nullptr && *env != '\0' ? atoi(env) != 0 : hp.srv != nullptr;
+            if (hp.async) {
+                LLAMA_LOG_INFO("%s: CPU share: async host calls (a thread of the device backend serves them, the device waits for it)\n", __func__);
+            }
+        }
 
         // Alias virtual loop layers to their canonical physical layer's slot maps
         // (also with no_alloc, so --fit measures looped layers as cached)
@@ -1938,6 +1962,16 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             download(g);
         }
+        if (hp.srv && hp.srv->n_calls > 0) {
+            int n_graph = 0;
+            for (int8_t v : hp.srv_ok) {
+                n_graph += v < 0;
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: CPU pool: %zu calls, %zu jobs, %.2f misses/job, %.1f us/call%s\n", hp.srv->n_calls, hp.srv->n_jobs,
+                hp.srv->n_jobs ? (double) hp.srv->n_miss/hp.srv->n_jobs : 0.0, hp.srv->ns/1e3/hp.srv->n_calls, "");
+            GGML_UNUSED(n_graph);
+        }
+        hp.srv.reset();
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
@@ -1974,6 +2008,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 3, nullptr, 1, const_cast<char *>("ggml_internal_host_call"));
         const int64_t addr[3] = { (intptr_t) hp.base, hp.base != nullptr ? (intptr_t) &serve_fn : 0, (intptr_t) p };
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = hp.async ? 1 : 0;
         return res;
     }
 
@@ -1982,8 +2017,8 @@ struct llama_moe_cache::impl {
     ggml_tensor * build_host_add(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * ticket, ggml_tensor * host_ids, ggml_tensor * selected, ggml_tensor * input) const {
         ggml_tensor * args[] = { ticket, host_ids, selected, input };
         ggml_tensor * res = ggml_custom_inplace(ctx, experts, args, 4, nullptr, 1, const_cast<char *>("ggml_internal_host_add"));
-        const int64_t addr = hp.base != nullptr ? (intptr_t) (hp.base + hp.off_result) : 0;
-        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        const int64_t addr[2] = { hp.base != nullptr ? (intptr_t) (hp.base + hp.off_result) : 0, hp.async ? (intptr_t) hp.base : 0 };
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
         return res;
     }
 
@@ -2068,6 +2103,39 @@ struct llama_moe_cache::impl {
         hp.id = id;
         hp.ok = true;
         return true;
+    }
+
+    void init_cpu_pool(const llama_model & model) {
+        const int n_threads = moe_cpu::moe_cpu_server::threads_from_env();
+        hp.srv = std::make_unique<moe_cpu::moe_cpu_server>(layers.size(), (int) max_in_graph);
+        hp.srv_ok.assign(layers.size(), -1);
+        int n_ok = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0 || il >= model.layers.size()) {
+                continue;
+            }
+            bool scaled = false;
+            for (const auto & sc : l.scales) {
+                for (const auto & v : sc) {
+                    scaled = scaled || !v.empty();
+                }
+            }
+            const llama_layer & ml = model.layers[il];
+            if (!scaled && hp.srv->set_layer((int) il, ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps)) {
+                hp.srv_ok[il] = 0;
+                n_ok++;
+            }
+        }
+        if (n_ok == 0) {
+            LLAMA_LOG_WARN("%s: GGML_MOE_CPU_THREADS: no layer has experts that the CPU pool can compute, using the graph\n", __func__);
+            hp.srv.reset();
+            return;
+        }
+        hp.srv->start(n_threads);
+        LLAMA_LOG_INFO("%s: CPU share served by a pool of %d threads%s%s%s for %d layers\n", __func__, n_threads,
+            getenv("GGML_MOE_CPU_CPUS") ? " pinned to " : "", getenv("GGML_MOE_CPU_CPUS") ? getenv("GGML_MOE_CPU_CPUS") : "",
+            hp.srv->mirror.empty() ? "" : ", NUMA-mirrored experts", n_ok);
     }
 
     // the threads of the context for a graph of n_tokens tokens, as llama_context::graph_compute picks them
@@ -2187,6 +2255,9 @@ struct llama_moe_cache::impl {
         res->n_ids    = ggml_nelements(selected);
         res->n_result = ggml_nelements(out);
         res->graph    = graph;
+        res->il       = il;
+        res->n_used   = selected->ne[0];
+        res->n_in     = input->ne[0];
         return res.get();
     }
 
@@ -2210,6 +2281,46 @@ struct llama_moe_cache::impl {
             n_miss += host_ids[i] >= 0 && std::find(host_ids, host_ids + i, host_ids[i]) == host_ids + i;
         }
         hp.n_cpu.fetch_add(n_miss);
+
+        if (hp.srv && p.il >= 0 && p.il < (int32_t) hp.srv_ok.size() && hp.srv_ok[p.il] >= 0 && hp.srv->has_layer(p.il) &&
+                ggml_nelements(ggml_graph_node(p.graph, -1)) == p.n_result) {
+            // the arguments as get_host_part placed them: ids, selected, input, each padded to 64 bytes
+            const int64_t n_tokens = p.n_ids/p.n_used;
+            const size_t  size_ids = GGML_PAD(p.n_ids*sizeof(int32_t), 64);
+            const float * input    = (const float *) (hp.base + 64 + 2*size_ids);
+            float       * result   = (float *) (hp.base + hp.off_result);
+            const int64_t n_out    = p.n_result/p.n_ids;
+            if (hp.srv_ok[p.il] == 1) {
+                hp.srv->serve(p.il, host_ids, (int) p.n_used, (int) n_tokens, input, p.n_in, result, n_out);
+                return;
+            }
+            // first call of the layer: the pool and the graph must agree on the rows of the host experts
+            std::vector<float> mine(p.n_result, 0.0f);
+            hp.srv->serve(p.il, host_ids, (int) p.n_used, (int) n_tokens, input, p.n_in, mine.data(), n_out);
+            if (ggml_backend_graph_compute(hp.backend.get(), p.graph) != GGML_STATUS_SUCCESS) {
+                std::copy(mine.begin(), mine.end(), result); // the device adds the result in any case
+                return;
+            }
+            double d2 = 0.0, r2 = 0.0;
+            for (int64_t k = 0; k < p.n_ids; ++k) {
+                if (host_ids[k] < 0) {
+                    continue;
+                }
+                for (int64_t i = 0; i < n_out; ++i) {
+                    const double a = mine[k*n_out + i], b = result[k*n_out + i];
+                    d2 += (a - b)*(a - b);
+                    r2 += b*b;
+                }
+            }
+            const double rel = r2 > 0.0 ? std::sqrt(d2/r2) : (d2 > 0.0 ? 1.0 : 0.0);
+            hp.srv_ok[p.il] = std::isfinite(rel) && rel < 2e-2 ? 1 : -1;
+            if (hp.srv_ok[p.il] < 0) {
+                LLAMA_LOG_WARN("%s: layer %d: the CPU pool differs from the graph (relative L2 %.3g), the graph computes this layer\n", __func__, p.il, rel);
+            } else {
+                LLAMA_LOG_DEBUG("%s: layer %d: the CPU pool matches the graph (relative L2 %.3g)\n", __func__, p.il, rel);
+            }
+            return;
+        }
 
         const int32_t n_threads = hp.n_threads_next.load();
         if (n_threads != hp.n_threads) {
