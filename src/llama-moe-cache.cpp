@@ -1892,7 +1892,14 @@ struct llama_moe_cache::impl {
                 }
             }
             const llama_layer & ml = model.layers[il];
-            if (!scaled && hp.srv->set_layer((int) il, ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps)) {
+            // a clamped swiglu: the pool computes ggml_swiglu_clamp (gate capped, up clamped); the archs that clamp
+            // the silu output instead (see build_moe_ffn) stay in the graph
+            const float limit = il < model.hparams.swiglu_clamp_exp.size() ? model.hparams.swiglu_clamp_exp[il] : 0.0f;
+            const llm_arch arch = model.arch;
+            const bool clamp_ok = limit <= 1e-6f || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ||
+                arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH;
+            if (!scaled && clamp_ok && hp.srv->set_layer((int) il, ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps,
+                                             limit > 1e-6f ? limit : 0.0f)) {
                 hp.srv_ok[il] = 0;
                 n_ok++;
             }
@@ -2052,6 +2059,13 @@ struct llama_moe_cache::impl {
         }
         hp.n_cpu.fetch_add(n_miss);
 
+        if (hp.srv && p.il >= 0 && p.il < (int32_t) hp.srv_ok.size() && hp.srv_ok[p.il] == 0 &&
+                ggml_nelements(ggml_graph_node(p.graph, -1)) != p.n_result) {
+            const ggml_tensor * last = ggml_graph_node(p.graph, -1);
+            LLAMA_LOG_WARN("%s: layer %d: the CPU pool cannot serve this layer: the host graph ends in %s (%s, %lld elements), expected %lld; the graph computes it\n",
+                __func__, p.il, last->name, ggml_op_desc(last), (long long) ggml_nelements(last), (long long) p.n_result);
+            hp.srv_ok[p.il] = -1;
+        }
         if (hp.srv && p.il >= 0 && p.il < (int32_t) hp.srv_ok.size() && hp.srv_ok[p.il] >= 0 && hp.srv->has_layer(p.il) &&
                 ggml_nelements(ggml_graph_node(p.graph, -1)) == p.n_result) {
             // the arguments as get_host_part placed them: ids, selected, input, each padded to 64 bytes

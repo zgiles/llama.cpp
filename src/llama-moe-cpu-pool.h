@@ -138,6 +138,33 @@ inline uint64_t moe_now_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// start reading a range of (possibly mmap'd, not yet resident) weights ahead of a copy: faulting an mmap of a
+// network file page by page measured ~200-300 MB/s on a 2-socket Cascade Lake box (DeepSeek-V4-Pro, 766 GiB of experts)
+inline void moe_willneed(const void * p, size_t n) {
+#if defined(__linux__)
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095;
+    madvise((void *) a, n + ((uintptr_t) p - a), MADV_WILLNEED);
+#else
+    GGML_UNUSED(p);
+    GGML_UNUSED(n);
+#endif
+}
+
+// first row of node s's share of R rows over n nodes (shard mode)
+inline int moe_shard_lo(int R, int s, int n) {
+    return (int) ((int64_t) R * s / n);
+}
+
+// silu(gate) * up, with the gate capped at limit and up clamped to [-limit, limit] when limit > 0
+// (ggml_swiglu_clamp, used by DeepSeek-V4 and a few other archs)
+inline float moe_swiglu(float g, float u, float limit) {
+    if (limit > 0.0f) {
+        g = std::min(g, limit);
+        u = std::clamp(u, -limit, limit);
+    }
+    return g/(1.0f + expf(-g)) * u;
+}
+
 // One async CPU-miss job: the whole FFN of the missed experts of ONE token in one layer, reduced
 // with the router weights into out[n_embd]. Two phases and ONE barrier:
 //   1. items (miss m, block b of rows of n_ff): gate and up rows -> swiglu -> quantize that block of
@@ -155,6 +182,10 @@ struct moe_cpu_job {
     int n_embd = 0;
     int n_ff   = 0;
     int blk    = 0;          // block size of the down vec_dot type, divides n_ff
+    float limit = 0.0f;      // swiglu clamp limit, 0 = none (see moe_swiglu)
+    // GGML_MOE_CPU_MIRROR=2: each NUMA node holds only its share of every expert's rows (moe_shard_lo), and
+    // the threads of a node compute exactly those rows, so every weight read is node-local without a copy per node
+    bool shard = false;
     size_t blk_bytes = 0;    // bytes of one quantized block of h
     size_t hq_row    = 0;    // bytes of one quantized h vector
 
@@ -438,6 +469,31 @@ struct moe_cpu_pool {
 
     std::vector<int> cpu_node; // cpu -> NUMA node, empty if unknown
 
+    // shard mode: node of each pool thread, its rank among that node's threads, and threads per node
+    std::vector<int> thr_node, thr_rank, node_cnt;
+
+    // false if some node in [0, n_nodes) has no pool thread (its share of the rows would never be computed)
+    bool init_nodes(const std::vector<int> & cpus, int n_nodes) {
+        if (cpus.empty() || cpu_node.empty()) {
+            return false;
+        }
+        thr_node.assign(n_threads, 0);
+        thr_rank.assign(n_threads, 0);
+        node_cnt.assign(n_nodes, 0);
+        for (int i = 0; i < n_threads; ++i) {
+            const int c = cpus[i % cpus.size()];
+            const int nd = c < (int) cpu_node.size() ? std::min(std::max(cpu_node[c], 0), n_nodes - 1) : 0;
+            thr_node[i] = nd;
+            thr_rank[i] = node_cnt[nd]++;
+        }
+        for (int nd = 0; nd < n_nodes; ++nd) {
+            if (node_cnt[nd] == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     int node_of_this_thread(int n_nodes) const {
 #if defined(__linux__)
         if (n_nodes > 1 && !cpu_node.empty()) {
@@ -489,7 +545,7 @@ struct moe_cpu_pool {
             return;
         }
         const int nth = n_threads;
-        const int nd  = node_of_this_thread(j.n_nodes);
+        const int nd  = j.shard ? thr_node[ith] : node_of_this_thread(j.n_nodes);
 
         // phase 1: gate/up -> swiglu -> quantized h, by (miss, block)
         {
@@ -527,21 +583,31 @@ struct moe_cpu_pool {
                         for (int c = 0; c < j.n_embd; ++c) { g += (double) row[c]*j.x[c]; }
                         j.tf_up(j.up[nd][m] + r*j.up_row, row.data(), j.n_embd);
                         for (int c = 0; c < j.n_embd; ++c) { u += (double) row[c]*j.x[c]; }
+                        if (j.limit > 0.0f) {
+                            g = std::min(g, (double) j.limit);
+                            u = std::clamp(u, (double) -j.limit, (double) j.limit);
+                        }
                         j.hf[m*j.n_ff + r] = (float) (g/(1.0 + exp(-g)) * u);
                     }
                 }
             } else if (j.mode == 2) {
-                // even split of all (miss, row) pairs: thread ith takes rows [a, b) of the concatenation
-                const int R = j.n_miss * j.n_ff;
-                const int a = (int) ((int64_t) R * ith / nth);
-                const int b = (int) ((int64_t) R * (ith + 1) / nth);
+                // even split of all (miss, row) pairs: thread ith takes rows [a, b) of the concatenation;
+                // in shard mode the concatenation is of this node's rows [f0, f1) and split among its threads
+                const int f0 = j.shard ? moe_shard_lo(j.n_ff, nd, j.n_nodes)     : 0;
+                const int f1 = j.shard ? moe_shard_lo(j.n_ff, nd + 1, j.n_nodes) : j.n_ff;
+                const int k  = j.shard ? thr_rank[ith] : ith;
+                const int K  = j.shard ? node_cnt[nd]  : nth;
+                const int nr = f1 - f0;
+                const int R = j.n_miss * nr;
+                const int a = (int) ((int64_t) R * k / K);
+                const int b = (int) ((int64_t) R * (k + 1) / K);
                 for (int i = (j.dbg & 1) ? b : a; i < b; ++i) {
-                    const int m = i / j.n_ff;
-                    const int r = i % j.n_ff;
+                    const int m = i / nr;
+                    const int r = f0 + i % nr;
                     float g, u;
                     j.vd_gate(j.n_embd, &g, 0, j.gate[nd][m] + (size_t) r*j.gate_row, 0, xg, 0, 1);
                     j.vd_up  (j.n_embd, &u, 0, j.up[nd][m]   + (size_t) r*j.up_row,   0, xu, 0, 1);
-                    j.hf[i] = g/(1.0f + expf(-g)) * u;
+                    j.hf[(size_t) m*j.n_ff + r] = moe_swiglu(g, u, j.limit);
                 }
 
             } else
@@ -553,7 +619,7 @@ struct moe_cpu_pool {
                     float g, u;
                     j.vd_gate(j.n_embd, &g, 0, j.gate[nd][m] + r*j.gate_row, 0, xg, 0, 1);
                     j.vd_up  (j.n_embd, &u, 0, j.up[nd][m]   + r*j.up_row,   0, xu, 0, 1);
-                    h[k] = g/(1.0f + expf(-g)) * u;
+                    h[k] = moe_swiglu(g, u, j.limit);
                 }
                 j.q_h(h, j.hq + m*j.hq_row + b*j.blk_bytes, j.blk);
             }
@@ -623,8 +689,13 @@ struct moe_cpu_pool {
             const int nm = j.n_miss;
             GGML_ASSERT(nm <= moe_cpu_job::max_miss_local && j.hq_row <= sizeof(hqloc[0]));
             const int nl = (j.n_embd + 15) / 16;   // whole 64-byte lines of out per thread
-            const int r0 = std::min(j.n_embd, (int) ((int64_t) nl * ith / nth) * 16);
-            const int r1 = std::min(j.n_embd, (int) ((int64_t) nl * (ith + 1) / nth) * 16);
+            // shard mode: this node's lines [L0, L1), split among its threads
+            const int L0 = j.shard ? moe_shard_lo(nl, nd, j.n_nodes)     : 0;
+            const int L1 = j.shard ? moe_shard_lo(nl, nd + 1, j.n_nodes) : nl;
+            const int k  = j.shard ? thr_rank[ith] : ith;
+            const int K  = j.shard ? node_cnt[nd]  : nth;
+            const int r0 = std::min(j.n_embd, (L0 + (int) ((int64_t) (L1 - L0) * k / K)) * 16);
+            const int r1 = std::min(j.n_embd, (L0 + (int) ((int64_t) (L1 - L0) * (k + 1) / K)) * 16);
             if (r1 > r0) {
                 for (int m = 0; m < nm; ++m) {
                     moe_copy_spread(hqloc[m], j.hq + m*j.hq_row, j.hq_row, ith, nth);
@@ -746,6 +817,7 @@ struct moe_cpu_server {
         const ggml_tensor * up   = nullptr; // == gate for a fused gate_up tensor (up rows follow the gate rows)
         const ggml_tensor * down = nullptr;
         size_t up_off = 0;                  // byte offset of the up rows inside an expert of `up`
+        float limit = 0.0f;                 // swiglu clamp limit, 0 = none
     };
 
     struct scratch {
@@ -763,6 +835,9 @@ struct moe_cpu_server {
     int n_nodes = 1;
     std::vector<int> cpu_node;
     std::unordered_map<const ggml_tensor *, std::vector<uint8_t *>> mirror;
+    // shard mode: per tensor, per node, a pointer p and expert stride such that p + e*stride + r*nb[1] is row r of
+    // expert e for the rows of that node's share (the buffer holds only those rows)
+    std::unordered_map<const ggml_tensor *, std::vector<std::pair<uint8_t *, size_t>>> shard;
     std::vector<std::pair<void *, size_t>> mirror_maps;
 
     // stats
@@ -794,8 +869,9 @@ struct moe_cpu_server {
     }
 
     // a layer whose experts are a plain SwiGLU FFN of host tensors with CPU vec_dot kernels; else false (the ggml graph serves it)
-    bool set_layer(int il, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down, const ggml_tensor * gate_up) {
+    bool set_layer(int il, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down, const ggml_tensor * gate_up, float limit = 0.0f) {
         layer l;
+        l.limit = limit;
         if (gate_up != nullptr) {
             l.gate = l.up = gate_up;
             l.up_off = (size_t) (gate_up->ne[1]/2) * gate_up->nb[1];
@@ -832,11 +908,30 @@ struct moe_cpu_server {
     void start(int n_threads) {
         uint64_t spin_ns = (uint64_t) std::max(0, env_int("GGML_MOE_CPU_SPIN_US", 3000)) * 1000ull;
         const std::vector<int> cpus = moe_parse_cpu_list(getenv("GGML_MOE_CPU_CPUS"));
-        if (env_int("GGML_MOE_CPU_MIRROR", 0) != 0) {
+        const int mirror_mode = env_int("GGML_MOE_CPU_MIRROR", 0);
+        if (mirror_mode == 1) {
             build_mirror();
         }
         pool = std::make_unique<moe_cpu_pool>(n_threads, spin_ns, cpus);
         pool->cpu_node = cpu_node;
+        if (mirror_mode == 2) {
+            if (n_nodes < 2 || mode != 2 || f32 || !pool->init_nodes(cpus, n_nodes)) {
+                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2 needs >= 2 NUMA nodes, GGML_MOE_CPU_CPUS with threads on every node, "
+                    "mode 2 and no F32 reference; the experts stay where they are\n", __func__);
+            } else {
+                build_shard();
+            }
+        }
+    }
+
+    const uint8_t * expert(const ggml_tensor * t, int nd, int64_t e) const {
+        if (!shard.empty()) {
+            const auto it = shard.find(t);
+            if (it != shard.end()) {
+                return it->second[nd].first + e*it->second[nd].second;
+            }
+        }
+        return base(t, nd) + e*t->nb[2];
     }
 
     const uint8_t * base(const ggml_tensor * t, int nd) const {
@@ -852,7 +947,8 @@ struct moe_cpu_server {
     // the job for the misses of one token: ids[k] >= 0 are experts left to the host, row k of out_rows gets their result
     int build_job(scratch & sc, const layer & l, const int32_t * ids, int n_ids, const float * x, float * out, int64_t out_stride) const {
         moe_cpu_job & job = sc.job;
-        job.n_nodes = mirror.empty() ? 1 : n_nodes;
+        job.n_nodes = mirror.empty() && shard.empty() ? 1 : n_nodes;
+        job.shard   = !shard.empty();
         job.per_row = true;
         int nm = 0;
         for (int k = 0; k < n_ids; ++k) {
@@ -862,9 +958,9 @@ struct moe_cpu_server {
             }
             GGML_ASSERT(nm < moe_cpu_job::max_miss);
             for (int nd = 0; nd < job.n_nodes; ++nd) {
-                job.gate[nd][nm] = base(l.gate, nd) + e*l.gate->nb[2];
-                job.up  [nd][nm] = base(l.up,   nd) + e*l.up->nb[2] + l.up_off;
-                job.down[nd][nm] = base(l.down, nd) + e*l.down->nb[2];
+                job.gate[nd][nm] = expert(l.gate, nd, e);
+                job.up  [nd][nm] = expert(l.up,   nd, e) + l.up_off;
+                job.down[nd][nm] = expert(l.down, nd, e);
             }
             job.wt[nm]       = 1.0f;
             job.out_rows[nm] = out + k*out_stride;
@@ -897,6 +993,7 @@ struct moe_cpu_server {
         }
         job.n_embd    = n_embd;
         job.n_ff      = n_ff;
+        job.limit     = l.limit;
         job.blk       = (int) ggml_blck_size(vt_down);
         job.blk_bytes = ggml_type_size(vt_down);
         job.hq_row    = ggml_row_size(vt_down, n_ff);
@@ -1039,6 +1136,7 @@ struct moe_cpu_server {
                         const size_t n = ggml_nbytes(t);
                         const size_t a = n * i / per_node;
                         const size_t b = n * (i + 1) / per_node;
+                        moe_willneed((const uint8_t *) t->data + a, b - a);
                         memcpy(mirror[t][nd] + a, (const uint8_t *) t->data + a, b - a);
                     }
                 });
@@ -1048,6 +1146,106 @@ struct moe_cpu_server {
             w.join();
         }
         fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR: %zu expert tensors copied to %d NUMA nodes, %.1f GiB in %.1f s\n",
+            __func__, tensors.size(), n_nodes, total/1024.0/1024.0/1024.0, (moe_now_ns() - t0)/1e9);
+#endif
+    }
+
+    // GGML_MOE_CPU_MIRROR=2: ONE copy of the experts, split by rows over the NUMA nodes. Node s holds rows
+    // [moe_shard_lo(n_ff, s), moe_shard_lo(n_ff, s+1)) of every gate/up expert and the matching whole 16-row
+    // lines of every down expert, the rows its threads compute in run(). Same node-local reads as the
+    // mirror, at 1x the expert size instead of n_nodes x (DeepSeek-V4-Pro: 766 GiB of experts, 1.5 TB RAM).
+    void build_shard() {
+#if defined(__linux__)
+        std::vector<std::pair<const ggml_tensor *, bool>> tensors; // (tensor, is down)
+        for (const layer & l : layers) {
+            if (l.down == nullptr) {
+                continue;
+            }
+            if (l.gate == l.up) {
+                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2 does not support fused gate_up experts; the experts stay where they are\n", __func__);
+                return;
+            }
+            for (const ggml_tensor * t : { l.gate, l.up }) {
+                if (std::find(tensors.begin(), tensors.end(), std::make_pair(t, false)) == tensors.end()) {
+                    tensors.emplace_back(t, false);
+                }
+            }
+            if (std::find(tensors.begin(), tensors.end(), std::make_pair((const ggml_tensor *) l.down, true)) == tensors.end()) {
+                tensors.emplace_back(l.down, true);
+            }
+        }
+        // rows of node nd's share of tensor t
+        auto rows_of = [&](const ggml_tensor * t, bool down, int nd, int & r0, int & r1) {
+            const int R = (int) t->ne[1];
+            if (down) {
+                const int nl = (R + 15) / 16;
+                r0 = std::min(R, moe_shard_lo(nl, nd, n_nodes) * 16);
+                r1 = std::min(R, moe_shard_lo(nl, nd + 1, n_nodes) * 16);
+            } else {
+                r0 = moe_shard_lo(R, nd, n_nodes);
+                r1 = moe_shard_lo(R, nd + 1, n_nodes);
+            }
+        };
+        const uint64_t t0 = moe_now_ns();
+        size_t total = 0;
+        const size_t huge = 2u << 20;
+        for (const auto & [t, down] : tensors) {
+            auto & parts = shard[t];
+            parts.resize(n_nodes);
+            for (int nd = 0; nd < n_nodes; ++nd) {
+                int r0, r1;
+                rows_of(t, down, nd, r0, r1);
+                const size_t stride = (size_t) (r1 - r0) * t->nb[1];
+                const size_t sz = std::max(huge, (stride * t->ne[2] + huge - 1) / huge * huge);
+                void * p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) {
+                    throw std::runtime_error("GGML_MOE_CPU_MIRROR=2: mmap failed");
+                }
+                madvise(p, sz, MADV_HUGEPAGE);
+                unsigned long mask = 1ul << nd;
+                syscall(SYS_mbind, p, sz, 2 /* MPOL_BIND */, &mask, (unsigned long) moe_cpu_job::max_nodes + 1, 0);
+                mirror_maps.emplace_back(p, sz);
+                parts[nd] = { (uint8_t *) p - (size_t) r0 * t->nb[1], stride };
+                total += sz;
+            }
+        }
+        // copy each node's rows with threads pinned to that node (first touch lands there too), all nodes at once
+        const int per_node = 8;
+        std::vector<std::thread> workers;
+        for (int nd = 0; nd < n_nodes; ++nd) {
+            std::vector<int> cpus;
+            for (int c = 0; c < (int) cpu_node.size(); ++c) {
+                if (cpu_node[c] == nd) {
+                    cpus.push_back(c);
+                }
+            }
+            for (int i = 0; i < per_node; ++i) {
+                workers.emplace_back([&, nd, i, cpus] {
+                    if (!cpus.empty()) {
+                        cpu_set_t set;
+                        CPU_ZERO(&set);
+                        CPU_SET(cpus[i % cpus.size()], &set);
+                        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+                    }
+                    for (const auto & [t, down] : tensors) {
+                        int r0, r1;
+                        rows_of(t, down, nd, r0, r1);
+                        const auto & part = shard[t][nd];
+                        const int64_t ne = t->ne[2];
+                        const int64_t e0 = ne * i / per_node, e1 = ne * (i + 1) / per_node;
+                        moe_willneed((const uint8_t *) t->data + e0*t->nb[2], (size_t) (e1 - e0) * t->nb[2]);
+                        for (int64_t e = e0; e < e1; ++e) {
+                            memcpy(part.first + e*part.second + (size_t) r0 * t->nb[1],
+                                   (const uint8_t *) t->data + e*t->nb[2] + (size_t) r0 * t->nb[1], (size_t) (r1 - r0) * t->nb[1]);
+                        }
+                    }
+                });
+            }
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+        fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2: %zu expert tensors split by rows over %d NUMA nodes, %.1f GiB in %.1f s\n",
             __func__, tensors.size(), n_nodes, total/1024.0/1024.0/1024.0, (moe_now_ns() - t0)/1e9);
 #endif
     }
