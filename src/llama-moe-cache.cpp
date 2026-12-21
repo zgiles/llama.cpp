@@ -1905,8 +1905,13 @@ struct llama_moe_cache::impl {
             const llm_arch arch = model.arch;
             const bool clamp_ok = limit <= 1e-6f || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ||
                 arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH;
-            if (!scaled && clamp_ok && hp.srv->set_layer((int) il, ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps,
-                                             limit > 1e-6f ? limit : 0.0f)) {
+            // NemoChonk: gate-less experts, relu(16*tanh(x/16))^2 (LLM_FFN_RELU_SQR with hparams.relu_clamp, see build_moe)
+            const bool relu_sqr = arch == LLM_ARCH_NEMOCHONK;
+            const bool ok = !scaled && (relu_sqr ?
+                hp.srv->set_layer((int) il, nullptr, ml.ffn_up_exps, ml.ffn_down_exps, nullptr, model.hparams.relu_clamp, true) :
+                clamp_ok && hp.srv->set_layer((int) il, ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps, ml.ffn_gate_up_exps,
+                                              limit > 1e-6f ? limit : 0.0f));
+            if (ok) {
                 hp.srv_ok[il] = 0;
                 n_ok++;
             }
