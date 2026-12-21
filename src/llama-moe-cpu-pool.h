@@ -165,6 +165,16 @@ inline float moe_swiglu(float g, float u, float limit) {
     return g/(1.0f + expf(-g)) * u;
 }
 
+// relu(u)^2 for the gate-less experts of NemoChonk (LLM_FFN_RELU_SQR), with u first squashed to
+// limit*tanh(u/limit) when limit > 0, as build_relu_clamp does in the graph
+inline float moe_relu_sqr(float u, float limit) {
+    if (limit > 0.0f) {
+        u = limit*tanhf(u/limit);
+    }
+    u = u > 0.0f ? u : 0.0f;
+    return u*u;
+}
+
 // One async CPU-miss job: the whole FFN of the missed experts of ONE token in one layer, reduced
 // with the router weights into out[n_embd]. Two phases and ONE barrier:
 //   1. items (miss m, block b of rows of n_ff): gate and up rows -> swiglu -> quantize that block of
@@ -177,12 +187,15 @@ inline float moe_swiglu(float g, float u, float limit) {
 struct moe_cpu_job {
     static constexpr int max_miss = 64;
     static constexpr int max_miss_local = 16;  // mode 1: per-thread quantized h copies
+    // mode 2: bytes of one miss's quantized h in the per-thread copy (8192 covers n_ff 7168 at Q8_0: NemoChonk Flash)
+    static constexpr size_t max_hq_row = 8192;
 
     int n_miss = 0;
     int n_embd = 0;
     int n_ff   = 0;
     int blk    = 0;          // block size of the down vec_dot type, divides n_ff
-    float limit = 0.0f;      // swiglu clamp limit, 0 = none (see moe_swiglu)
+    float limit = 0.0f;      // swiglu clamp limit, 0 = none (see moe_swiglu); the tanh limit of relu_sqr
+    bool relu_sqr = false;   // no gate: h = moe_relu_sqr(up . x), gate[] is unused
     // GGML_MOE_CPU_MIRROR=2: each NUMA node holds only its share of every expert's rows (moe_shard_lo), and
     // the threads of a node compute exactly those rows, so every weight read is node-local without a copy per node
     bool shard = false;
@@ -579,10 +592,14 @@ struct moe_cpu_pool {
                     for (int k = 0; k < j.blk; ++k) {
                         const int r = b*j.blk + k;
                         double g = 0.0, u = 0.0;
-                        j.tf_gate(j.gate[nd][m] + r*j.gate_row, row.data(), j.n_embd);
-                        for (int c = 0; c < j.n_embd; ++c) { g += (double) row[c]*j.x[c]; }
                         j.tf_up(j.up[nd][m] + r*j.up_row, row.data(), j.n_embd);
                         for (int c = 0; c < j.n_embd; ++c) { u += (double) row[c]*j.x[c]; }
+                        if (j.relu_sqr) {
+                            j.hf[m*j.n_ff + r] = moe_relu_sqr((float) u, j.limit);
+                            continue;
+                        }
+                        j.tf_gate(j.gate[nd][m] + r*j.gate_row, row.data(), j.n_embd);
+                        for (int c = 0; c < j.n_embd; ++c) { g += (double) row[c]*j.x[c]; }
                         if (j.limit > 0.0f) {
                             g = std::min(g, (double) j.limit);
                             u = std::clamp(u, (double) -j.limit, (double) j.limit);
@@ -605,8 +622,12 @@ struct moe_cpu_pool {
                     const int m = i / nr;
                     const int r = f0 + i % nr;
                     float g, u;
+                    j.vd_up(j.n_embd, &u, 0, j.up[nd][m] + (size_t) r*j.up_row, 0, xu, 0, 1);
+                    if (j.relu_sqr) {
+                        j.hf[(size_t) m*j.n_ff + r] = moe_relu_sqr(u, j.limit);
+                        continue;
+                    }
                     j.vd_gate(j.n_embd, &g, 0, j.gate[nd][m] + (size_t) r*j.gate_row, 0, xg, 0, 1);
-                    j.vd_up  (j.n_embd, &u, 0, j.up[nd][m]   + (size_t) r*j.up_row,   0, xu, 0, 1);
                     j.hf[(size_t) m*j.n_ff + r] = moe_swiglu(g, u, j.limit);
                 }
 
@@ -617,8 +638,12 @@ struct moe_cpu_pool {
                 for (int k = 0; k < j.blk; ++k) {
                     const int r = b*j.blk + k;
                     float g, u;
+                    j.vd_up(j.n_embd, &u, 0, j.up[nd][m] + r*j.up_row, 0, xu, 0, 1);
+                    if (j.relu_sqr) {
+                        h[k] = moe_relu_sqr(u, j.limit);
+                        continue;
+                    }
                     j.vd_gate(j.n_embd, &g, 0, j.gate[nd][m] + r*j.gate_row, 0, xg, 0, 1);
-                    j.vd_up  (j.n_embd, &u, 0, j.up[nd][m]   + r*j.up_row,   0, xu, 0, 1);
                     h[k] = moe_swiglu(g, u, j.limit);
                 }
                 j.q_h(h, j.hq + m*j.hq_row + b*j.blk_bytes, j.blk);
@@ -685,7 +710,7 @@ struct moe_cpu_pool {
             // a private copy of every miss's quantized h (written moments ago by all the other threads:
             // copy first, never dot against the shared buffer -- see moe_copy_spread), then this
             // thread's own output rows over ALL the misses, so out is written with no reduction step
-            alignas(64) uint8_t hqloc[moe_cpu_job::max_miss_local][4352];
+            alignas(64) uint8_t hqloc[moe_cpu_job::max_miss_local][moe_cpu_job::max_hq_row];
             const int nm = j.n_miss;
             GGML_ASSERT(nm <= moe_cpu_job::max_miss_local && j.hq_row <= sizeof(hqloc[0]));
             const int nl = (j.n_embd + 15) / 16;   // whole 64-byte lines of out per thread
@@ -817,7 +842,8 @@ struct moe_cpu_server {
         const ggml_tensor * up   = nullptr; // == gate for a fused gate_up tensor (up rows follow the gate rows)
         const ggml_tensor * down = nullptr;
         size_t up_off = 0;                  // byte offset of the up rows inside an expert of `up`
-        float limit = 0.0f;                 // swiglu clamp limit, 0 = none
+        float limit = 0.0f;                 // swiglu clamp limit, 0 = none; the tanh limit of relu_sqr
+        bool relu_sqr = false;              // gate-less relu^2 experts: gate == up and is never read
     };
 
     struct scratch {
@@ -868,11 +894,19 @@ struct moe_cpu_server {
 #endif
     }
 
-    // a layer whose experts are a plain SwiGLU FFN of host tensors with CPU vec_dot kernels; else false (the ggml graph serves it)
-    bool set_layer(int il, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down, const ggml_tensor * gate_up, float limit = 0.0f) {
+    // a layer whose experts are a plain SwiGLU FFN (or, with relu_sqr, a gate-less relu^2 FFN) of host tensors with CPU
+    // vec_dot kernels; else false (the ggml graph serves it)
+    bool set_layer(int il, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down, const ggml_tensor * gate_up,
+            float limit = 0.0f, bool relu_sqr = false) {
         layer l;
         l.limit = limit;
-        if (gate_up != nullptr) {
+        l.relu_sqr = relu_sqr;
+        if (relu_sqr) {
+            if (gate != nullptr || gate_up != nullptr) {
+                return false;
+            }
+            l.gate = l.up = up;
+        } else if (gate_up != nullptr) {
             l.gate = l.up = gate_up;
             l.up_off = (size_t) (gate_up->ne[1]/2) * gate_up->nb[1];
         } else {
@@ -994,6 +1028,7 @@ struct moe_cpu_server {
         job.n_embd    = n_embd;
         job.n_ff      = n_ff;
         job.limit     = l.limit;
+        job.relu_sqr  = l.relu_sqr;
         job.blk       = (int) ggml_blck_size(vt_down);
         job.blk_bytes = ggml_type_size(vt_down);
         job.hq_row    = ggml_row_size(vt_down, n_ff);
@@ -1014,7 +1049,9 @@ struct moe_cpu_server {
         job.vd_down   = tr_down->vec_dot;
         job.q_h       = ggml_get_type_traits_cpu(vt_down)->from_float;
         job.f32       = f32;
-        job.mode      = (nm <= moe_cpu_job::max_miss_local && job.hq_row <= 4352) ? mode : 0;
+        job.mode      = (nm <= moe_cpu_job::max_miss_local && job.hq_row <= moe_cpu_job::max_hq_row) ? mode : 0;
+        // mode 0 reads whole experts, which shard mode does not hold on any one node (build_shard refuses such layers)
+        GGML_ASSERT(!job.shard || job.mode == 2);
         if (f32) {
             job.x       = x;
             job.tf_gate = ggml_get_type_traits(l.gate->type)->to_float;
@@ -1161,7 +1198,13 @@ struct moe_cpu_server {
             if (l.down == nullptr) {
                 continue;
             }
-            if (l.gate == l.up) {
+            const ggml_type vt_down = ggml_get_type_traits_cpu(l.down->type)->vec_dot_type;
+            if (ggml_row_size(vt_down, l.down->ne[0]) > moe_cpu_job::max_hq_row) {
+                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2: an expert FFN of %lld rows is too wide for mode 2; the experts stay where they are\n",
+                    __func__, (long long) l.down->ne[0]);
+                return;
+            }
+            if (l.gate == l.up && !l.relu_sqr) {
                 fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2 does not support fused gate_up experts; the experts stay where they are\n", __func__);
                 return;
             }
