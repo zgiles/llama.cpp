@@ -206,6 +206,171 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void moe_dot_mxfp4
         out[t] = _mm512_reduce_add_ps(acc[t]) + corr;
     }
 }
+// Tiled MXFP4 x q8p kernel for the batched job: 32 weight rows against up to 6 activation vectors at once.
+// ggml's rows are unpacked once per 16-row group (moe_g16_unpack: gathers, no repacked copy of the experts)
+// into a scratch where, per 32-element block, zmm g holds the u8 codes (k + 12) of elements 4g..4g+3 of the
+// 16 rows; one vpdpbusd against a broadcast of 4 activation bytes then does 4 MACs for each of the 16 rows,
+// the int32 sums run over a whole block, and the two scales are applied once per block. Two groups and 6
+// vectors = 12 independent vpdpbusd chains (latency 5, two per cycle). Same int32 block sums as
+// moe_dot_mxfp4_q8p, so results differ from vec_dot only in the order of the float sums.
+// MEASURED (dev-tests/bench-gemm-mxfp4.cpp, NemoChonk Flash expert shapes, 80 vectors per expert):
+// 115 GMAC/s on one core, 103-109 per thread with 44 threads (moe_dot_mxfp4_q8p: 13-17; ggml vec_dot: 9-10);
+// 8.7 vs 7.0 GMAC/s at 1 vector per expert.
+inline size_t moe_g16_scratch_bytes(int64_t n) {
+    return (size_t) (n/32)*(512 + 64);
+}
+
+// rows w[0..15] (stride rowb, ggml block_mxfp4: e8m0 then 16 bytes of codes) -> scratch for moe_g32_tile
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void moe_g16_unpack(const uint8_t * w, size_t rowb, int64_t n, uint8_t * scr) {
+    const int64_t nb = n/32;
+    const __m512i tbl = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m512i m4  = _mm512_set1_epi8(0x0f);
+    const __m512i one = _mm512_set1_epi32(1), two = _mm512_set1_epi32(2), sub = _mm512_set1_epi32(0x00200000);
+    const __m512i ff  = _mm512_set1_epi32(0xff);
+    const __m512i idx = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), _mm512_set1_epi32((int) rowb));
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t * blk = w + b*17;
+        uint8_t * u = scr + b*512;
+        for (int j = 0; j < 4; ++j) {
+            const __m512i P = _mm512_i32gather_epi32(idx, (const void *) (blk + 1 + 4*j), 1);
+            _mm512_store_si512((void *) (u + j*64),       _mm512_shuffle_epi8(tbl, _mm512_and_si512(P, m4)));
+            _mm512_store_si512((void *) (u + (j + 4)*64), _mm512_shuffle_epi8(tbl, _mm512_and_si512(_mm512_srli_epi16(P, 4), m4)));
+        }
+        // E8M0 halved, as ggml_e8m0_to_fp32_half: (e - 1) << 23 for e >= 2, else 0x00200000 << e
+        const __m512i e   = _mm512_and_si512(_mm512_i32gather_epi32(idx, (const void *) blk, 1), ff);
+        const __m512i nrm = _mm512_slli_epi32(_mm512_sub_epi32(e, one), 23);
+        const __m512i sbn = _mm512_sllv_epi32(sub, e);
+        _mm512_store_si512((void *) (scr + nb*512 + b*64), _mm512_mask_blend_epi32(_mm512_cmpge_epi32_mask(e, two), sbn, nrm));
+    }
+}
+
+// The activations of moe_g32_tile, "q8g": [n int8 (ggml's Q8_0 values)][d: n/32 floats][ci: n/32 int32], ci_b = -12 sum(q
+// in block b) (the codes are stored as k + 12). Half the size of q8p, which repeats each d 8 times for
+// moe_dot_mxfp4_q8p: with q8p, one expert's ~60 down-projection inputs (15 KB each at n_ff 7168) did not fit in L2
+// next to the unpacked rows, and each was read again for every 32-row group.
+inline size_t moe_q8g_bytes(int64_t n) {
+    return (size_t) ((n + (n/32)*8 + 63)/64*64);
+}
+
+// outs[t][0..31] = (rows of scr0, then rows of scr1) . xs[t] (q8g vectors of n), t < T
+template <int T>
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void moe_g32_tile(
+        const uint8_t * scr0, const uint8_t * scr1, int64_t n, const uint8_t * const * xs, float * const * outs) {
+    const int64_t nb = n/32;
+    const float * sw0p = (const float *) (scr0 + nb*512);
+    const float * sw1p = (const float *) (scr1 + nb*512);
+    const uint8_t * x[T];
+    __m512 acc0[T], acc1[T];
+#pragma GCC unroll 8
+    for (int t = 0; t < T; ++t) { x[t] = xs[t]; acc0[t] = _mm512_setzero_ps(); acc1[t] = _mm512_setzero_ps(); }
+    for (int64_t b = 0; b < nb; ++b) {
+        __m512i s0[T], s1[T];
+#pragma GCC unroll 8
+        for (int t = 0; t < T; ++t) { s0[t] = s1[t] = _mm512_set1_epi32(((const int32_t *) (x[t] + n + nb*4))[b]); }
+#pragma GCC unroll 8
+        for (int g = 0; g < 8; ++g) {
+            const __m512i U0 = _mm512_load_si512((const void *) (scr0 + b*512 + g*64));
+            const __m512i U1 = _mm512_load_si512((const void *) (scr1 + b*512 + g*64));
+#pragma GCC unroll 8
+            for (int t = 0; t < T; ++t) {
+                const __m512i A = _mm512_set1_epi32(((const int32_t *) (x[t] + b*32))[g]);
+                s0[t] = _mm512_dpbusd_epi32(s0[t], U0, A);
+                s1[t] = _mm512_dpbusd_epi32(s1[t], U1, A);
+            }
+        }
+        const __m512 sw0 = _mm512_load_ps(sw0p + b*16), sw1 = _mm512_load_ps(sw1p + b*16);
+#pragma GCC unroll 8
+        for (int t = 0; t < T; ++t) {
+            const __m512 d = _mm512_set1_ps(((const float *) (x[t] + n))[b]);
+            acc0[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s0[t]), _mm512_mul_ps(sw0, d), acc0[t]);
+            acc1[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s1[t]), _mm512_mul_ps(sw1, d), acc1[t]);
+        }
+    }
+#pragma GCC unroll 8
+    for (int t = 0; t < T; ++t) { _mm512_storeu_ps(outs[t], acc0[t]); _mm512_storeu_ps(outs[t] + 16, acc1[t]); }
+}
+
+constexpr int moe_g32_tok = 6;  // vectors per moe_g32_tile call
+
+// e^x for 16 floats (Cephes expf: x = k ln2 + r, degree-6 polynomial in r, scaled by 2^k), ~2 ulp
+__attribute__((target("avx512f"))) inline __m512 moe_exp16(__m512 x) {
+    x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-88.0f)), _mm512_set1_ps(88.0f));
+    const __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693359375f), x);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(-2.12194440e-4f), r);
+    __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_fmadd_ps(_mm512_mul_ps(p, r), r, _mm512_add_ps(r, _mm512_set1_ps(1.0f)));
+    return _mm512_scalef_ps(p, k);
+}
+
+// tanh(y) for y >= 0: a 4-term series below 0.125, (1 - e^-2y)/(1 + e^-2y) above, 1 from 9
+__attribute__((target("avx512f"))) inline __m512 moe_tanh16_pos(__m512 y) {
+    const __m512 y2 = _mm512_mul_ps(y, y);
+    __m512 s = _mm512_fmadd_ps(y2, _mm512_set1_ps(-17.0f/315.0f), _mm512_set1_ps(2.0f/15.0f));
+    s = _mm512_fmadd_ps(s, y2, _mm512_set1_ps(-1.0f/3.0f));
+    s = _mm512_fmadd_ps(_mm512_mul_ps(s, y2), y, y);
+    const __m512 t = moe_exp16(_mm512_mul_ps(y, _mm512_set1_ps(-2.0f)));
+    __m512 m = _mm512_div_ps(_mm512_sub_ps(_mm512_set1_ps(1.0f), t), _mm512_add_ps(_mm512_set1_ps(1.0f), t));
+    m = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(y, _mm512_set1_ps(0.125f), _CMP_LT_OQ), m, s);
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(y, _mm512_set1_ps(9.0f), _CMP_GE_OQ), m, _mm512_set1_ps(1.0f));
+}
+
+// h[0..31] = moe_relu_sqr(u[i], limit), vectorized (the scalar version spent most of a batched job in tanhf)
+__attribute__((target("avx512f"))) inline void moe_relu_sqr32(const float * u, float * h, float limit) {
+    for (int i = 0; i < 32; i += 16) {
+        __m512 x = _mm512_max_ps(_mm512_loadu_ps(u + i), _mm512_setzero_ps());  // relu first: tanh is odd
+        if (limit > 0.0f) {
+            x = _mm512_mul_ps(_mm512_set1_ps(limit), moe_tanh16_pos(_mm512_mul_ps(x, _mm512_set1_ps(1.0f/limit))));
+        }
+        _mm512_storeu_ps(h + i, _mm512_mul_ps(x, x));
+    }
+}
+
+// h[0..31] = moe_swiglu(g[i], u[i], limit), vectorized
+__attribute__((target("avx512f"))) inline void moe_swiglu32(const float * g, const float * u, float * h, float limit) {
+    for (int i = 0; i < 32; i += 16) {
+        __m512 gv = _mm512_loadu_ps(g + i), uv = _mm512_loadu_ps(u + i);
+        if (limit > 0.0f) {
+            gv = _mm512_min_ps(gv, _mm512_set1_ps(limit));
+            uv = _mm512_min_ps(_mm512_max_ps(uv, _mm512_set1_ps(-limit)), _mm512_set1_ps(limit));
+        }
+        const __m512 sg = _mm512_div_ps(gv, _mm512_add_ps(_mm512_set1_ps(1.0f), moe_exp16(_mm512_sub_ps(_mm512_setzero_ps(), gv))));
+        _mm512_storeu_ps(h + i, _mm512_mul_ps(sg, uv));
+    }
+}
+
+// block b of a q8g vector of n straight from 32 floats, rounded as ggml's x86 quantize_row_q8_0 rounds them
+// (d = amax/127 stored as fp16, q = nearest-even of x*127/amax)
+__attribute__((target("avx512f,avx512bw,f16c"))) inline void moe_q8g_quant32(const float * h, int64_t n, int64_t b, uint8_t * dst) {
+    const __m512 v0 = _mm512_loadu_ps(h), v1 = _mm512_loadu_ps(h + 16);
+    const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+    const float d  = amax / 127.0f;
+    const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+    const float dh = _cvtsh_ss(_cvtss_sh(d, 0));
+    const __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, _mm512_set1_ps(id)));
+    const __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, _mm512_set1_ps(id)));
+    _mm_storeu_si128((__m128i *) (dst + b*32),      _mm512_cvtsepi32_epi8(q0));
+    _mm_storeu_si128((__m128i *) (dst + b*32 + 16), _mm512_cvtsepi32_epi8(q1));
+    const int sum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+    ((float *) (dst + n))[b] = dh;
+    ((int32_t *) (dst + n + (n/32)*4))[b] = -12*sum;
+}
+
+inline void moe_g32_tile_n(int T, const uint8_t * scr0, const uint8_t * scr1, int64_t n, const uint8_t * const * xs, float * const * outs) {
+    switch (T) {
+        case 1: moe_g32_tile<1>(scr0, scr1, n, xs, outs); break;
+        case 2: moe_g32_tile<2>(scr0, scr1, n, xs, outs); break;
+        case 3: moe_g32_tile<3>(scr0, scr1, n, xs, outs); break;
+        case 4: moe_g32_tile<4>(scr0, scr1, n, xs, outs); break;
+        case 5: moe_g32_tile<5>(scr0, scr1, n, xs, outs); break;
+        default: moe_g32_tile<6>(scr0, scr1, n, xs, outs); break;
+    }
+}
 #endif
 
 // the batched job can use moe_dot_mxfp4_q8p for rows of type t and n columns
@@ -314,6 +479,9 @@ struct moe_cpu_bjob {
 
     // moe_dot_mxfp4_q8p for the up (and gate) rows: xq holds q8p vectors; for the down rows: hq holds q8p vectors
     bool k_up = false, k_down = false;
+    // moe_g32_tile for both projections (needs k_up and k_down, and every node's rows in whole 32-row groups):
+    // items are (expert, 32-row group), and step 1 quantizes h itself (a group of up rows = one Q8_0 block of h)
+    bool k_g = false;
 };
 
 // One async CPU-miss job: the whole FFN of the missed experts of ONE token in one layer, reduced
@@ -704,8 +872,143 @@ struct moe_cpu_pool {
     // batched jobs: when thread 0 started, and when the two barriers opened (for stats)
     alignas(64) std::atomic<uint64_t> bt0 { 0 }, bt1 { 0 }, bt2 { 0 };
 
+    // thread k of K's share of the items (expert e, unit u < nu) of a batched job, split by cost (pairs of e + 1 per
+    // unit): fn(e, u0, u1) for each expert's run of units
+    template <typename F> static void batch_share(const moe_cpu_bjob & b, int nu, int k, int K, F && fn) {
+        if (nu <= 0) {
+            return;
+        }
+        const int64_t C  = b.cost[b.n_exp] * nu;
+        const int64_t c0 = C * k / K;
+        const int64_t c1 = C * (k + 1) / K;
+        auto locate = [&](int64_t c, int & e, int & r) {
+            e = (int) (std::upper_bound(b.cost.begin(), b.cost.begin() + b.n_exp + 1, c / nu) - b.cost.begin()) - 1;
+            e = std::min(std::max(e, 0), b.n_exp - 1);
+            const int64_t per = b.cost[e + 1] - b.cost[e];
+            const int64_t rel = c - b.cost[e] * nu;
+            r = (int) std::min<int64_t>(nu, (rel + per - 1) / per);
+            if (r >= nu) { e++; r = 0; }
+        };
+        int e0, r0, e1, r1;
+        locate(c0, e0, r0);
+        locate(c1, e1, r1);
+        if (k == K - 1) { e1 = b.n_exp; r1 = 0; }
+        for (int e = e0; e < b.n_exp && (e < e1 || (e == e1 && r1 > 0)); ++e) {
+            const int ua = e == e0 ? r0 : 0;
+            const int ub = e == e1 ? r1 : nu;
+            if (ub > ua) {
+                fn(e, ua, ub);
+            }
+        }
+    }
+
+#if defined(MOE_CPU_X86_DISPATCH)
+    // the batched job with moe_g32_tile (b.k_g): items (expert, 32-row group) in both steps; step 1 quantizes each
+    // group's 32 values of h (one Q8_0 block) into hq, so there is no F32 h and step 2 is empty
+    void run_batch_g(const moe_cpu_bjob & b, int ith, uint64_t my_gen) {
+        int nd, k, K;
+        thread_place(b.shard, b.n_nodes, ith, nd, k, K);
+        static thread_local std::vector<uint8_t> scr_v;
+        static thread_local std::vector<float>   gbuf;   // SwiGLU: the gate rows' results for one expert's pairs
+        const size_t sb = moe_g16_scratch_bytes(std::max(b.n_embd, b.n_ff));
+        if (scr_v.size() < 2*sb + 64) {
+            scr_v.resize(2*sb + 64);
+        }
+        uint8_t * scr0 = (uint8_t *) (((uintptr_t) scr_v.data() + 63) & ~(uintptr_t) 63);
+        uint8_t * scr1 = scr0 + sb;
+        constexpr int TT = moe_g32_tok;
+
+        // step 1: this node's up (and gate) rows, by 32-row group -> h -> hq
+        {
+            const int f0 = b.shard ? moe_shard_lo(b.n_ff, nd, b.n_nodes)     : 0;
+            const int f1 = b.shard ? moe_shard_lo(b.n_ff, nd + 1, b.n_nodes) : b.n_ff;
+            batch_share(b, (f1 - f0) / 32, k, K, [&](int e, int u0, int u1) {
+                const int p0 = b.off[e], np = b.off[e + 1] - p0;
+                const uint8_t * wu = b.up  [nd*b.n_exp + e];
+                const uint8_t * wg = b.gate[nd*b.n_exp + e];
+                if (!b.relu_sqr && gbuf.size() < (size_t) np*32) {
+                    gbuf.resize((size_t) np*32);
+                }
+                for (int u = u0; u < u1; ++u) {
+                    const int r = f0 + 32*u;
+                    const uint8_t * xs[TT];
+                    float * outs[TT];
+                    if (!b.relu_sqr) {
+                        moe_g16_unpack(wg + (size_t) r*b.gate_row,        b.gate_row, b.n_embd, scr0);
+                        moe_g16_unpack(wg + (size_t) (r + 16)*b.gate_row, b.gate_row, b.n_embd, scr1);
+                        for (int q = 0; q < np; q += TT) {
+                            const int T = std::min(TT, np - q);
+                            for (int t = 0; t < T; ++t) {
+                                xs[t]   = b.xq + (size_t) b.ptok[p0 + q + t]*b.xq_bytes;
+                                outs[t] = gbuf.data() + (size_t) (q + t)*32;
+                            }
+                            moe_g32_tile_n(T, scr0, scr1, b.n_embd, xs, outs);
+                        }
+                    }
+                    moe_g16_unpack(wu + (size_t) r*b.up_row,        b.up_row, b.n_embd, scr0);
+                    moe_g16_unpack(wu + (size_t) (r + 16)*b.up_row, b.up_row, b.n_embd, scr1);
+                    alignas(64) float ub[TT][32];
+                    for (int q = 0; q < np; q += TT) {
+                        const int T = std::min(TT, np - q);
+                        for (int t = 0; t < T; ++t) {
+                            xs[t]   = b.xq + (size_t) b.ptok[p0 + q + t]*b.xq_bytes;
+                            outs[t] = ub[t];
+                        }
+                        moe_g32_tile_n(T, scr0, scr1, b.n_embd, xs, outs);
+                        for (int t = 0; t < T; ++t) {
+                            alignas(64) float h[32];
+                            if (b.relu_sqr) {
+                                moe_relu_sqr32(ub[t], h, b.limit);
+                            } else {
+                                moe_swiglu32(gbuf.data() + (size_t) (q + t)*32, ub[t], h, b.limit);
+                            }
+                            moe_q8g_quant32(h, b.n_ff, r/32, b.hq + (size_t) (p0 + q + t)*b.hq_row);
+                        }
+                    }
+                }
+            });
+        }
+        barrier(arrived, bar_gen, my_gen);
+        if (ith == 0) { bt1.store(moe_now_ns(), std::memory_order_relaxed); }
+        barrier(arrived2, bar2_gen, my_gen);   // no step 2; keeps the monotonic counters in step
+        if (ith == 0) { bt2.store(moe_now_ns(), std::memory_order_relaxed); }
+
+        // step 3: this node's output rows, by 32-row group of every expert
+        {
+            const int nl = (b.n_embd + 15) / 16;
+            const int R0 = b.shard ? std::min(b.n_embd, moe_shard_lo(nl, nd, b.n_nodes) * 16)     : 0;
+            const int R1 = b.shard ? std::min(b.n_embd, moe_shard_lo(nl, nd + 1, b.n_nodes) * 16) : b.n_embd;
+            batch_share(b, (R1 - R0) / 32, k, K, [&](int e, int u0, int u1) {
+                const int p0 = b.off[e], np = b.off[e + 1] - p0;
+                const uint8_t * wd = b.down[nd*b.n_exp + e];
+                for (int u = u0; u < u1; ++u) {
+                    const int r = R0 + 32*u;
+                    moe_g16_unpack(wd + (size_t) r*b.down_row,        b.down_row, b.n_ff, scr0);
+                    moe_g16_unpack(wd + (size_t) (r + 16)*b.down_row, b.down_row, b.n_ff, scr1);
+                    const uint8_t * xs[TT];
+                    float * outs[TT];
+                    for (int q = 0; q < np; q += TT) {
+                        const int T = std::min(TT, np - q);
+                        for (int t = 0; t < T; ++t) {
+                            xs[t]   = b.hq + (size_t) (p0 + q + t)*b.hq_row;
+                            outs[t] = b.pout[p0 + q + t] + r;
+                        }
+                        moe_g32_tile_n(T, scr0, scr1, b.n_ff, xs, outs);
+                    }
+                }
+            });
+        }
+    }
+#endif
+
     void run_batch(const moe_cpu_bjob & b, int ith, uint64_t my_gen) {
         if (ith == 0) { bt0.store(moe_now_ns(), std::memory_order_relaxed); }
+#if defined(MOE_CPU_X86_DISPATCH)
+        if (b.k_g) {
+            run_batch_g(b, ith, my_gen);
+            return;
+        }
+#endif
         int nd, k, K;
         thread_place(b.shard, b.n_nodes, ith, nd, k, K);
         const int nth = n_threads;
@@ -1479,12 +1782,29 @@ struct moe_cpu_server {
         const ggml_type vt_down = tr_down->vec_dot_type;
         b.k_up   = moe_q8p_ok(l.up->type, n_embd) && (l.relu_sqr || moe_q8p_ok(l.gate->type, n_embd));
         b.k_down = moe_q8p_ok(l.down->type, n_ff);
-        b.xq_bytes = b.k_up ? moe_q8p_bytes(n_embd) : ggml_row_size(vt_up, n_embd);
+        // GGML_MOE_CPU_GEMM=0: the batched job keeps moe_dot_mxfp4_q8p (A/B)
+        static const bool gemm = env_int("GGML_MOE_CPU_GEMM", 1) != 0;
+        b.k_g = gemm && b.k_up && b.k_down && n_embd % 32 == 0 && n_ff % 32 == 0;
+        for (int nd = 0; nd < b.n_nodes && b.k_g && b.shard; ++nd) {
+            const int nl = (n_embd + 15) / 16;
+            b.k_g = moe_shard_lo(n_ff, nd, b.n_nodes) % 32 == 0 && moe_shard_lo(n_ff, nd + 1, b.n_nodes) % 32 == 0 &&
+                    std::min(n_embd, moe_shard_lo(nl, nd, b.n_nodes) * 16) % 32 == 0 &&
+                    std::min(n_embd, moe_shard_lo(nl, nd + 1, b.n_nodes) * 16) % 32 == 0;
+        }
+        b.xq_bytes = b.k_g ? moe_q8g_bytes(n_embd) : b.k_up ? moe_q8p_bytes(n_embd) : ggml_row_size(vt_up, n_embd);
         uint8_t * xq = bat.aligned(bat.xq, b.xq_bytes*n_tokens);
         std::vector<uint8_t> q8(ggml_row_size(vt_up, n_embd));
         for (int t = 0; t < n_tokens; ++t) {
             uint8_t * dst = xq + (size_t) t*b.xq_bytes;
             const float * xt = x + (size_t) t*n_in;
+#if defined(MOE_CPU_X86_DISPATCH)
+            if (b.k_g) {
+                for (int64_t q = 0; q < n_embd/32; ++q) {
+                    moe_q8g_quant32(xt + q*32, n_embd, q, dst);
+                }
+                continue;
+            }
+#endif
             if (b.k_up) {
                 ggml_get_type_traits_cpu(vt_up)->from_float(xt, q8.data(), n_embd);
                 for (int64_t q = 0; q < n_embd/32; ++q) {
@@ -1503,13 +1823,15 @@ struct moe_cpu_server {
         b.relu_sqr  = l.relu_sqr;
         b.blk       = (int) ggml_blck_size(vt_down);
         b.blk_bytes = ggml_type_size(vt_down);
-        b.hq_row    = b.k_down ? moe_q8p_bytes(n_ff) : ggml_row_size(vt_down, n_ff);
+        b.hq_row    = b.k_g ? moe_q8g_bytes(n_ff) : b.k_down ? moe_q8p_bytes(n_ff) : ggml_row_size(vt_down, n_ff);
         b.gate_row  = l.gate->nb[1];
         b.up_row    = l.up->nb[1];
         b.down_row  = l.down->nb[1];
-        bat.hf.resize((size_t) b.n_pair*n_ff);
+        if (!b.k_g) {
+            bat.hf.resize((size_t) b.n_pair*n_ff);
+        }
         b.xq      = xq;
-        b.hf      = bat.hf.data();
+        b.hf      = b.k_g ? nullptr : bat.hf.data();
         b.hq      = bat.aligned(bat.hq, b.hq_row*b.n_pair);
         b.vd_gate = tr_gate->vec_dot;
         b.vd_up   = tr_up->vec_dot;
