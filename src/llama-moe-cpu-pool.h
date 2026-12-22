@@ -117,6 +117,110 @@ inline bool moe_quantize_row_q8_K(const float * x, void * vy, int64_t k) {
     return false;
 }
 
+// MXFP4 weights x int8 activations for several activation vectors at once (the batched job), with AVX512-VNNI.
+// ggml's x86 vec_dot for MXFP4 is AVX2, one row by one vector: it decodes the 4-bit values again for every
+// vector. MEASURED (NemoChonk Nano, batched job, 44 threads): ~6 GMAC/s per core with it, compute-bound.
+//
+// Activations are Q8_0 values (quantized by ggml's from_float, so the int8 values and the scales are ggml's)
+// in the q8p layout, made once per vector: [n int8][d: n/32 floats, each repeated 8 times][c: n/32 floats]
+// with c_b = -12 d_b sum(q in block b). A weight block is s_b * k_i, k in kvalues_mxfp4 (-12..12), s_b the
+// E8M0 scale halved; vpdpbusd needs unsigned x signed, so it multiplies u = k + 12 (0..24) and the
+// sum over the block is s_b (d_b sum(u q) + c_b). Two blocks per zmm. Results differ from vec_dot only in
+// the order of the float sums.
+inline size_t moe_q8p_bytes(int64_t n) {
+    const int64_t nb = n/32;
+    return (size_t) ((n + nb*32 + nb*4 + 63)/64*64);
+}
+
+// block b of a q8p vector from a block_q8_0 (fp16 d, int8 qs[32])
+inline void moe_q8p_block(const uint8_t * blk, int64_t n, int64_t b, uint8_t * dst) {
+    ggml_fp16_t dh;
+    memcpy(&dh, blk, sizeof(dh));
+    const float d = ggml_fp16_to_fp32(dh);
+    memcpy(dst + b*32, blk + 2, 32);
+    int sum = 0;
+    for (int i = 0; i < 32; ++i) {
+        sum += (int8_t) blk[2 + i];
+    }
+    float * dexp = (float *) (dst + n) + (b/2)*16 + (b%2)*8;
+    for (int i = 0; i < 8; ++i) {
+        dexp[i] = d;
+    }
+    float * c = (float *) (dst + n + (n/32)*32);
+    c[b] = -12.0f*d*(float) sum;
+}
+
+inline float moe_e8m0_half(uint8_t x) {  // = ggml_e8m0_to_fp32_half
+    const uint32_t bits = x < 2 ? 0x00200000u << x : (uint32_t) (x - 1) << 23;
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+#if defined(MOE_CPU_X86_DISPATCH)
+// out[t] = row . xs[t] for t < T <= 8; n a multiple of 64; row: n/32 block_mxfp4 (E8M0 scale, 16 bytes of codes)
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void moe_dot_mxfp4_q8p(int n, const uint8_t * row, const uint8_t * const * xs, int T, float * out) {
+    const int nb = n/32;
+    const __m512i tbl = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m512i m4  = _mm512_set1_epi8(0x0f);
+    __m512 acc[8];
+    for (int t = 0; t < T; ++t) {
+        acc[t] = _mm512_setzero_ps();
+    }
+    alignas(64) float sw[512];  // n <= 16384
+    for (int b = 0; b < nb; b += 2) {
+        const uint8_t * w0 = row + (size_t) b*17;
+        const uint8_t * w1 = w0 + 17;
+        const __m128i q0 = _mm_loadu_si128((const __m128i *) (w0 + 1));
+        const __m128i q1 = _mm_loadu_si128((const __m128i *) (w1 + 1));
+        // lanes: low codes of block b (elements 0..15), high codes (16..31), then the same for block b+1
+        __m512i X = _mm512_inserti32x4(_mm512_castsi128_si512(q0), q0, 1);
+        X = _mm512_inserti32x4(X, q1, 2);
+        X = _mm512_inserti32x4(X, q1, 3);
+        X = _mm512_mask_srli_epi16(X, (__mmask32) 0xFF00FF00u, X, 4);
+        const __m512i U = _mm512_shuffle_epi8(tbl, _mm512_and_si512(X, m4));
+        const float s0 = moe_e8m0_half(w0[0]);
+        const float s1 = moe_e8m0_half(w1[0]);
+        sw[b] = s0;
+        sw[b + 1] = s1;
+        const __m512 S = _mm512_mask_blend_ps((__mmask16) 0xFF00, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
+        for (int t = 0; t < T; ++t) {
+            const uint8_t * x = xs[t];
+            const __m512i A  = _mm512_load_si512((const void *) (x + (size_t) b*32));
+            const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), U, A);
+            const __m512  D  = _mm512_load_ps((const float *) (x + n) + b*8);
+            acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), _mm512_mul_ps(S, D), acc[t]);
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const float * c = (const float *) (xs[t] + n + (size_t) nb*32);
+        __m512 cs = _mm512_setzero_ps();
+        int b = 0;
+        for (; b + 16 <= nb; b += 16) {
+            cs = _mm512_fmadd_ps(_mm512_load_ps(sw + b), _mm512_loadu_ps(c + b), cs);
+        }
+        float corr = _mm512_reduce_add_ps(cs);
+        for (; b < nb; ++b) {
+            corr += sw[b]*c[b];
+        }
+        out[t] = _mm512_reduce_add_ps(acc[t]) + corr;
+    }
+}
+#endif
+
+// the batched job can use moe_dot_mxfp4_q8p for rows of type t and n columns
+inline bool moe_q8p_ok(ggml_type t, int64_t n) {
+#if defined(MOE_CPU_X86_DISPATCH)
+    static const bool vnni = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                             __builtin_cpu_supports("avx512vnni") && getenv("GGML_MOE_CPU_NO_VNNI") == nullptr;
+    return vnni && t == GGML_TYPE_MXFP4 && n % 64 == 0 && n <= 16384 &&
+           ggml_get_type_traits_cpu(t)->vec_dot_type == GGML_TYPE_Q8_0;
+#else
+    (void) t; (void) n;
+    return false;
+#endif
+}
+
 // Copy n bytes that MANY threads copy at the same moment (a buffer another core just wrote), one
 // 64-byte line at a time, each thread starting at a different line. MEASURED (bench-moe-pool, 44
 // threads on 2 sockets): all threads memcpy'ing the same 2.5 KB front to back cost ~25 us each --
@@ -174,6 +278,43 @@ inline float moe_relu_sqr(float u, float limit) {
     u = u > 0.0f ? u : 0.0f;
     return u*u;
 }
+
+// A batched job: the routed experts of MANY tokens in one layer (a ubatch too large for the per-token
+// jobs, see moe_cpu_server::serve_batch). The (token, expert) pairs are grouped by expert, so each
+// weight row is read from memory once and dotted against every token that selected the expert while
+// it is in L1. Same three steps and the same two barriers as a mode-2 job, with the same vec_dot
+// calls per (row, token), so each pair's result is what a per-token job gives:
+//   1. (expert, row) items, balanced by cost: up (and gate) rows -> F32 h of each pair
+//   2. h quantized to the down vec_dot type, (pair, block) items
+//   3. output rows r of every expert: out_p[r] = down_e[r] . hq_p for each pair p of expert e
+// In shard mode each node's threads take only that node's rows in steps 1 and 3.
+struct moe_cpu_bjob {
+    int    n_embd = 0, n_ff = 0, blk = 0;
+    float  limit = 0.0f;
+    bool   relu_sqr = false;
+    bool   shard = false;
+    int    n_nodes = 1;
+    size_t blk_bytes = 0, hq_row = 0, xq_bytes = 0;
+    size_t gate_row = 0, up_row = 0, down_row = 0;
+
+    int n_exp  = 0;               // distinct experts of the batch
+    int n_pair = 0;               // (token, expert) pairs
+    std::vector<const uint8_t *> gate, up, down; // [n_nodes][n_exp]
+    std::vector<int>     off;     // [n_exp + 1]: the pairs of expert e are off[e] .. off[e+1]-1
+    std::vector<int>     ptok;    // [n_pair] token of a pair
+    std::vector<float *> pout;    // [n_pair] output row of a pair (n_embd floats, no router weight)
+    std::vector<int64_t> cost;    // [n_exp + 1] prefix sums of the step-1 cost of the experts (per row)
+
+    const uint8_t * xq = nullptr; // [n_tok][xq_bytes] input quantized to the up (= gate) vec_dot type
+    float         * hf = nullptr; // [n_pair][n_ff]
+    uint8_t       * hq = nullptr; // [n_pair][hq_row]
+
+    ggml_vec_dot_t    vd_gate = nullptr, vd_up = nullptr, vd_down = nullptr;
+    ggml_from_float_t q_h     = nullptr;
+
+    // moe_dot_mxfp4_q8p for the up (and gate) rows: xq holds q8p vectors; for the down rows: hq holds q8p vectors
+    bool k_up = false, k_down = false;
+};
 
 // One async CPU-miss job: the whole FFN of the missed experts of ONE token in one layer, reduced
 // with the router weights into out[n_embd]. Two phases and ONE barrier:
@@ -235,6 +376,9 @@ struct moe_cpu_job {
 
     ggml_vec_dot_t    vd_gate = nullptr, vd_up = nullptr, vd_down = nullptr;
     ggml_from_float_t q_h     = nullptr;
+
+    // set: this job only carries a batched job (run_batch); the fields above are unused
+    const moe_cpu_bjob * batch = nullptr;
 
     // GGML_MOE_CPU_F32=1 (accuracy reference): dequantize each weight row and dot it with the F32
     // activation instead of quantizing the activation to the vec_dot type
@@ -522,7 +666,7 @@ struct moe_cpu_pool {
 
     // the last worker to finish: out = sum_m w_m * y_m (phase 2 left per-expert rows in ybuf)
     static void finish(const moe_cpu_job & j) {
-        if (j.f32 || j.mode == 2) {
+        if (j.batch != nullptr || j.f32 || j.mode == 2) {
             return;
         }
         if (j.per_row) {
@@ -550,7 +694,156 @@ struct moe_cpu_pool {
         }
     }
 
+    // node of thread ith and its rank and count among that node's threads (shard mode), or all threads as one node
+    void thread_place(bool shard, int n_nodes, int ith, int & nd, int & k, int & K) const {
+        nd = shard ? thr_node[ith] : node_of_this_thread(n_nodes);
+        k  = shard ? thr_rank[ith] : ith;
+        K  = shard ? node_cnt[nd]  : n_threads;
+    }
+
+    // batched jobs: when thread 0 started, and when the two barriers opened (for stats)
+    alignas(64) std::atomic<uint64_t> bt0 { 0 }, bt1 { 0 }, bt2 { 0 };
+
+    void run_batch(const moe_cpu_bjob & b, int ith, uint64_t my_gen) {
+        if (ith == 0) { bt0.store(moe_now_ns(), std::memory_order_relaxed); }
+        int nd, k, K;
+        thread_place(b.shard, b.n_nodes, ith, nd, k, K);
+        const int nth = n_threads;
+
+        // step 1: this node's rows [f0, f1) of every expert; thread k of K takes an even share of the cost,
+        // where a row of expert e costs (pairs of e + 1): one dot per pair, plus reading the row
+        {
+            const int f0 = b.shard ? moe_shard_lo(b.n_ff, nd, b.n_nodes)     : 0;
+            const int f1 = b.shard ? moe_shard_lo(b.n_ff, nd + 1, b.n_nodes) : b.n_ff;
+            const int nr = f1 - f0;
+            const int64_t C  = b.cost[b.n_exp] * nr;
+            const int64_t c0 = C * k / K;
+            const int64_t c1 = C * (k + 1) / K;
+            // first item at or after cost c: expert e, row offset
+            auto locate = [&](int64_t c, int & e, int & r) {
+                e = (int) (std::upper_bound(b.cost.begin(), b.cost.begin() + b.n_exp + 1, c / nr) - b.cost.begin()) - 1;
+                e = std::min(std::max(e, 0), b.n_exp - 1);
+                const int64_t per = b.cost[e + 1] - b.cost[e];          // cost of one row of e
+                const int64_t rel = c - b.cost[e] * nr;                 // cost into expert e
+                r = (int) std::min<int64_t>(nr, (rel + per - 1) / per);
+                if (r >= nr) { e++; r = 0; }
+            };
+            int e0, r0, e1, r1;
+            locate(c0, e0, r0);
+            locate(c1, e1, r1);
+            if (k == K - 1) { e1 = b.n_exp; r1 = 0; }
+            for (int e = e0; e < b.n_exp && (e < e1 || (e == e1 && r1 > 0)); ++e) {
+                const int ra = e == e0 ? r0 : 0;
+                const int rb = e == e1 ? r1 : nr;
+                const uint8_t * wu = b.up  [nd*b.n_exp + e];
+                const uint8_t * wg = b.gate[nd*b.n_exp + e];
+                for (int i = ra; i < rb; ++i) {
+                    const int r = f0 + i;
+                    const uint8_t * ru = wu + (size_t) r*b.up_row;
+#if defined(MOE_CPU_X86_DISPATCH)
+                    if (b.k_up) {
+                        for (int p0 = b.off[e]; p0 < b.off[e + 1]; p0 += 8) {
+                            const int T = std::min(8, b.off[e + 1] - p0);
+                            const uint8_t * xs[8];
+                            for (int t = 0; t < T; ++t) {
+                                xs[t] = b.xq + (size_t) b.ptok[p0 + t]*b.xq_bytes;
+                            }
+                            float u[8], g[8];
+                            moe_dot_mxfp4_q8p(b.n_embd, ru, xs, T, u);
+                            if (b.relu_sqr) {
+                                for (int t = 0; t < T; ++t) {
+                                    b.hf[(size_t) (p0 + t)*b.n_ff + r] = moe_relu_sqr(u[t], b.limit);
+                                }
+                                continue;
+                            }
+                            moe_dot_mxfp4_q8p(b.n_embd, wg + (size_t) r*b.gate_row, xs, T, g);
+                            for (int t = 0; t < T; ++t) {
+                                b.hf[(size_t) (p0 + t)*b.n_ff + r] = moe_swiglu(g[t], u[t], b.limit);
+                            }
+                        }
+                        continue;
+                    }
+#endif
+                    for (int p = b.off[e]; p < b.off[e + 1]; ++p) {
+                        const uint8_t * x = b.xq + (size_t) b.ptok[p]*b.xq_bytes;
+                        float u;
+                        b.vd_up(b.n_embd, &u, 0, ru, 0, x, 0, 1);
+                        if (b.relu_sqr) {
+                            b.hf[(size_t) p*b.n_ff + r] = moe_relu_sqr(u, b.limit);
+                            continue;
+                        }
+                        float g;
+                        b.vd_gate(b.n_embd, &g, 0, wg + (size_t) r*b.gate_row, 0, x, 0, 1);
+                        b.hf[(size_t) p*b.n_ff + r] = moe_swiglu(g, u, b.limit);
+                    }
+                }
+            }
+        }
+        barrier(arrived, bar_gen, my_gen);
+        if (ith == 0) { bt1.store(moe_now_ns(), std::memory_order_relaxed); }
+
+        // step 2: quantize h, all threads
+        {
+            const int nb = b.n_ff / b.blk;
+            const int64_t B = (int64_t) b.n_pair * nb;
+            const int64_t a = B * ith / nth;
+            const int64_t z = B * (ith + 1) / nth;
+            for (int64_t i = a; i < z; ++i) {
+                const int64_t p = i / nb;
+                const int64_t q = i % nb;
+                if (b.k_down) {
+                    uint8_t blk[34];
+                    b.q_h(b.hf + p*b.n_ff + q*b.blk, blk, b.blk);
+                    moe_q8p_block(blk, b.n_ff, q, b.hq + p*b.hq_row);
+                    continue;
+                }
+                b.q_h(b.hf + p*b.n_ff + q*b.blk, b.hq + p*b.hq_row + q*b.blk_bytes, b.blk);
+            }
+        }
+        barrier(arrived2, bar2_gen, my_gen);
+        if (ith == 0) { bt2.store(moe_now_ns(), std::memory_order_relaxed); }
+
+        // step 3: this node's whole 64-byte lines of the outputs, split among its threads; every expert for those rows
+        {
+            const int nl = (b.n_embd + 15) / 16;
+            const int L0 = b.shard ? moe_shard_lo(nl, nd, b.n_nodes)     : 0;
+            const int L1 = b.shard ? moe_shard_lo(nl, nd + 1, b.n_nodes) : nl;
+            const int r0 = std::min(b.n_embd, (L0 + (int) ((int64_t) (L1 - L0) * k / K)) * 16);
+            const int r1 = std::min(b.n_embd, (L0 + (int) ((int64_t) (L1 - L0) * (k + 1) / K)) * 16);
+            for (int e = 0; e < b.n_exp && r1 > r0; ++e) {
+                const uint8_t * wd = b.down[nd*b.n_exp + e];
+                for (int r = r0; r < r1; ++r) {
+                    const uint8_t * rd = wd + (size_t) r*b.down_row;
+#if defined(MOE_CPU_X86_DISPATCH)
+                    if (b.k_down) {
+                        for (int p0 = b.off[e]; p0 < b.off[e + 1]; p0 += 8) {
+                            const int T = std::min(8, b.off[e + 1] - p0);
+                            const uint8_t * xs[8];
+                            float y[8];
+                            for (int t = 0; t < T; ++t) {
+                                xs[t] = b.hq + (size_t) (p0 + t)*b.hq_row;
+                            }
+                            moe_dot_mxfp4_q8p(b.n_ff, rd, xs, T, y);
+                            for (int t = 0; t < T; ++t) {
+                                b.pout[p0 + t][r] = y[t];
+                            }
+                        }
+                        continue;
+                    }
+#endif
+                    for (int p = b.off[e]; p < b.off[e + 1]; ++p) {
+                        b.vd_down(b.n_ff, b.pout[p] + r, 0, rd, 0, b.hq + (size_t) p*b.hq_row, 0, 1);
+                    }
+                }
+            }
+        }
+    }
+
     void run(const moe_cpu_job & j, int ith, uint64_t my_gen) {
+        if (j.batch != nullptr) {
+            run_batch(*j.batch, ith, my_gen);
+            return;
+        }
         if (j.n_miss == 0) {
             // keep the monotonic barrier counters in step with the job count
             barrier(arrived, bar_gen, my_gen);
@@ -866,9 +1159,25 @@ struct moe_cpu_server {
     std::unordered_map<const ggml_tensor *, std::vector<std::pair<uint8_t *, size_t>>> shard;
     std::vector<std::pair<void *, size_t>> mirror_maps;
 
+    // serve_batch: the job and its buffers, reused
+    struct batch_scratch {
+        moe_cpu_bjob job;
+        moe_cpu_job  carrier;
+        std::vector<int> cnt, slot, fill;
+        std::vector<uint8_t> xq, hq;
+        std::vector<float> hf;
+        // n bytes of v from a 64-byte boundary
+        static uint8_t * aligned(std::vector<uint8_t> & v, size_t n) {
+            v.resize(n + 64);
+            return (uint8_t *) (((uintptr_t) v.data() + 63) & ~(uintptr_t) 63);
+        }
+    } bat;
+
     // stats
     size_t   n_calls = 0, n_jobs = 0, n_miss = 0;
     uint64_t ns = 0;
+    size_t   n_bcalls = 0, n_btok = 0, n_bpair = 0, n_bexp = 0;
+    uint64_t bns = 0, bns_prep = 0, bns_s1 = 0, bns_s2 = 0, bns_s3 = 0;
 
     static int env_int(const char * name, int def) {
         const char * v = getenv(name);
@@ -1081,6 +1390,150 @@ struct moe_cpu_server {
         }
         n_calls++;
         ns += moe_now_ns() - t0;
+    }
+
+    // serve_batch can compute layer il: gate and up dot against the same quantized input, and no F32 reference
+    bool batch_ok(int il) const {
+        if (!has_layer(il) || f32 || pool == nullptr) {
+            return false;
+        }
+        const layer & l = layers[il];
+        return ggml_get_type_traits_cpu(l.gate->type)->vec_dot_type == ggml_get_type_traits_cpu(l.up->type)->vec_dot_type;
+    }
+
+    // every routed expert of a ubatch of n_tokens tokens in layer il, as ONE batched job (moe_cpu_bjob)
+    // ids: [n_used, n_tokens], -1 to skip; x: [n_in, n_tokens]; out: [n_out, n_used, n_tokens], rows of skipped ids untouched
+    void serve_batch(int il, const int32_t * ids, int n_used, int n_tokens, const float * x, int64_t n_in, float * out, int64_t n_out) {
+        const uint64_t t0 = moe_now_ns();
+        const layer & l = layers[il];
+        moe_cpu_bjob & b = bat.job;
+        const int n_embd = (int) l.gate->ne[0];
+        const int n_ff   = (int) l.down->ne[0];
+        const int n_exp_all = (int) l.down->ne[2];
+        GGML_ASSERT(n_in == n_embd && n_out == l.down->ne[1]);
+
+        // group the pairs by expert (counting sort, experts in index order)
+        bat.cnt.assign(n_exp_all + 1, 0);
+        for (int i = 0; i < n_used*n_tokens; ++i) {
+            if (ids[i] >= 0) {
+                GGML_ASSERT(ids[i] < n_exp_all);
+                bat.cnt[ids[i] + 1]++;
+            }
+        }
+        bat.slot.assign(n_exp_all, -1);
+        b.n_exp = 0;
+        b.off.assign(1, 0);
+        for (int e = 0; e < n_exp_all; ++e) {
+            if (bat.cnt[e + 1] > 0) {
+                bat.slot[e] = b.n_exp++;
+                b.off.push_back(b.off.back() + bat.cnt[e + 1]);
+            }
+        }
+        b.n_pair = b.off.back();
+        if (b.n_pair == 0) {
+            return;
+        }
+        b.ptok.resize(b.n_pair);
+        b.pout.resize(b.n_pair);
+        bat.fill.assign(b.off.begin(), b.off.end() - 1);
+        for (int t = 0; t < n_tokens; ++t) {
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t e = ids[(size_t) t*n_used + k];
+                if (e < 0) {
+                    continue;
+                }
+                const int p = bat.fill[bat.slot[e]]++;
+                b.ptok[p] = t;
+                b.pout[p] = out + ((size_t) t*n_used + k)*n_out;
+            }
+        }
+        b.cost.resize(b.n_exp + 1);
+        b.cost[0] = 0;
+        for (int e = 0; e < b.n_exp; ++e) {
+            b.cost[e + 1] = b.cost[e] + (b.off[e + 1] - b.off[e]) + 1;
+        }
+
+        // weights of each expert on each node
+        b.shard   = !shard.empty();
+        b.n_nodes = mirror.empty() && shard.empty() ? 1 : n_nodes;
+        b.gate.resize((size_t) b.n_nodes*b.n_exp);
+        b.up  .resize((size_t) b.n_nodes*b.n_exp);
+        b.down.resize((size_t) b.n_nodes*b.n_exp);
+        for (int e = 0; e < n_exp_all; ++e) {
+            const int s = bat.slot[e];
+            if (s < 0) {
+                continue;
+            }
+            for (int nd = 0; nd < b.n_nodes; ++nd) {
+                b.gate[nd*b.n_exp + s] = expert(l.gate, nd, e);
+                b.up  [nd*b.n_exp + s] = expert(l.up,   nd, e) + l.up_off;
+                b.down[nd*b.n_exp + s] = expert(l.down, nd, e);
+            }
+        }
+
+        // the input of every token, quantized for the up (and gate) rows
+        const auto * tr_gate = ggml_get_type_traits_cpu(l.gate->type);
+        const auto * tr_up   = ggml_get_type_traits_cpu(l.up->type);
+        const auto * tr_down = ggml_get_type_traits_cpu(l.down->type);
+        const ggml_type vt_up   = tr_up->vec_dot_type;
+        const ggml_type vt_down = tr_down->vec_dot_type;
+        b.k_up   = moe_q8p_ok(l.up->type, n_embd) && (l.relu_sqr || moe_q8p_ok(l.gate->type, n_embd));
+        b.k_down = moe_q8p_ok(l.down->type, n_ff);
+        b.xq_bytes = b.k_up ? moe_q8p_bytes(n_embd) : ggml_row_size(vt_up, n_embd);
+        uint8_t * xq = bat.aligned(bat.xq, b.xq_bytes*n_tokens);
+        std::vector<uint8_t> q8(ggml_row_size(vt_up, n_embd));
+        for (int t = 0; t < n_tokens; ++t) {
+            uint8_t * dst = xq + (size_t) t*b.xq_bytes;
+            const float * xt = x + (size_t) t*n_in;
+            if (b.k_up) {
+                ggml_get_type_traits_cpu(vt_up)->from_float(xt, q8.data(), n_embd);
+                for (int64_t q = 0; q < n_embd/32; ++q) {
+                    moe_q8p_block(q8.data() + q*34, n_embd, q, dst);
+                }
+                continue;
+            }
+            if (vt_up != GGML_TYPE_Q8_K || !moe_quantize_row_q8_K(xt, dst, n_embd)) {
+                ggml_get_type_traits_cpu(vt_up)->from_float(xt, dst, n_embd);
+            }
+        }
+
+        b.n_embd    = n_embd;
+        b.n_ff      = n_ff;
+        b.limit     = l.limit;
+        b.relu_sqr  = l.relu_sqr;
+        b.blk       = (int) ggml_blck_size(vt_down);
+        b.blk_bytes = ggml_type_size(vt_down);
+        b.hq_row    = b.k_down ? moe_q8p_bytes(n_ff) : ggml_row_size(vt_down, n_ff);
+        b.gate_row  = l.gate->nb[1];
+        b.up_row    = l.up->nb[1];
+        b.down_row  = l.down->nb[1];
+        bat.hf.resize((size_t) b.n_pair*n_ff);
+        b.xq      = xq;
+        b.hf      = bat.hf.data();
+        b.hq      = bat.aligned(bat.hq, b.hq_row*b.n_pair);
+        b.vd_gate = tr_gate->vec_dot;
+        b.vd_up   = tr_up->vec_dot;
+        b.vd_down = tr_down->vec_dot;
+        b.q_h     = ggml_get_type_traits_cpu(vt_down)->from_float;
+
+        bat.carrier = moe_cpu_job();
+        bat.carrier.batch  = &b;
+        bat.carrier.n_miss = 1;
+        bat.carrier.mode   = 2;
+        const uint64_t tp = moe_now_ns();
+        pool->post(&bat.carrier);
+        pool->wait(pool->posted);
+        const uint64_t te = moe_now_ns();
+        bns_prep += tp - t0;
+        bns_s1   += pool->bt1.load() - pool->bt0.load();
+        bns_s2   += pool->bt2.load() - pool->bt1.load();
+        bns_s3   += te - pool->bt2.load();
+
+        n_bcalls++;
+        n_btok  += n_tokens;
+        n_bpair += b.n_pair;
+        n_bexp  += b.n_exp;
+        bns     += moe_now_ns() - t0;
     }
 
     static std::vector<int> read_cpu_node(int & n_nodes_out) {
