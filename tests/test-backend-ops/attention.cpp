@@ -2113,7 +2113,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // lightning_indexer
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
-            for (int nh : { 4, 16, 32, 64 }) {
+            for (int nh : { 4, 8, 16, 32, 64 }) {
                 for (auto [ns, nm] : { std::pair{1, 1}, std::pair{4, 4}, std::pair{4, 1} }) {
                     for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
                         test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, ns, nm, type_K));
@@ -2134,6 +2134,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         for (int bs : { 1, 7, 8, 33, 129 }) {
             for (int ns : { 1, 2 }) {
                 test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, ns, GGML_TYPE_F32));
+                test_cases.emplace_back(new test_lightning_indexer(128, 8, kv, bs, ns, ns, GGML_TYPE_F32));
             }
         }
     }
@@ -2367,7 +2368,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {
         for (int bs : { 1, 512, 2048 }) {
-            for (int nh : { 4, 16, 32, 64 }) {
+            for (int nh : { 4, 8, 16, 32, 64 }) {
                 for (int ns : { 1, 4 }) {
                     for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL}) {
                         test_cases.emplace_back(new test_lightning_indexer(128, nh, kv, bs, ns, ns, type_K));
