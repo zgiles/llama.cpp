@@ -2787,6 +2787,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the CPU pool computes every expert of the ubatch: it can return the weighted sum, so that only that crosses to the device
     if (cache.host_all && moe_cache != nullptr && !down_exps_b && !post_exp_norm && !weight_before_ffn) {
+        // the device takes the experts with the most tokens, the pool the others (GGML_MOE_GPU_TOP)
+        if (!up_exps_b && !gate_exps_b && !gate_up_exps_b && loras->empty()) {
+            ggml_tensor * moe_split = moe_cache->build_experts_split(*this, cache, cur, selected_experts, weights,
+                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                }, &build_experts);
+            if (moe_split != nullptr) {
+                cb(moe_split, "ffn_moe_out", il);
+                return moe_split;
+            }
+        }
         if (ggml_tensor * moe_sum = moe_cache->build_experts_sum(*this, cache, cur, selected_experts, weights)) {
             cb(moe_sum, "ffn_moe_out", il);
             return moe_sum;

@@ -86,6 +86,12 @@ public:
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
+    // 2a. with lookup.host_all and GGML_MOE_GPU_TOP: the router-weighted sum, [n_embd, n_tokens], the device computing the experts
+    //     with the most tokens of the ubatch (copied to staging slots) and the CPU pool the others; nullptr if it does not apply
+    ggml_tensor * build_experts_split(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+            ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights,
+            llama_moe_cache_build_experts_t build, void * user_data) const;
+
     // 2b. with lookup.host_all: the router-weighted sum of the experts, [n_embd, n_tokens], computed by the CPU pool, so that
     //     only that sum crosses to the device (not the n_expert_used rows per token); weights [1, n_expert_used, n_tokens]
     //     nullptr if the pool cannot (then build_experts)

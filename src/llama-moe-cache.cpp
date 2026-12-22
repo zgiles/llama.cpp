@@ -1147,6 +1147,10 @@ struct llama_moe_cache::impl {
             // a batched part that returns the router-weighted sum of each token (build_experts_sum): the call's second
             // argument is the weights, and the result is [n_out, n_tokens]
             bool    sum      = false;
+            // a split part (build_experts_split): the host gets the experts that the device does not, -1 for the others, so the
+            // count of the call is not n_used*n_tokens; the part is per number of tokens
+            bool    split    = false;
+            int64_t n_tok    = 0;
         };
 
         bool    ok = false;
@@ -1172,6 +1176,7 @@ struct llama_moe_cache::impl {
 
         std::vector<std::unique_ptr<part>>   parts;   // [n_layer*max_in_graph]
         std::vector<std::unique_ptr<part>>   bparts;  // [n_layer] batched parts
+        std::unordered_map<int64_t, std::unique_ptr<part>> sparts; // split parts, by layer << 32 | tokens
         // GGML_MOE_CPU_BATCH: ubatches of max_in_graph+1 .. batch_max tokens skip the cache, and the pool computes all their
         // routed experts batched by expert (moe_cpu_server::serve_batch); 0 (default) = off. The host memory holds that many tokens.
         // It pays where the device would otherwise copy most of the experts it uses over PCIe: MEASURED 2026-12-21, NemoChonk Flash
@@ -1963,6 +1968,97 @@ struct llama_moe_cache::impl {
         LLAMA_LOG_INFO("%s: CPU share served by a pool of %d threads%s%s%s for %d layers\n", __func__, n_threads,
             getenv("GGML_MOE_CPU_CPUS") ? " pinned to " : "", getenv("GGML_MOE_CPU_CPUS") ? getenv("GGML_MOE_CPU_CPUS") : "",
             hp.srv->mirror.empty() ? "" : ", NUMA-mirrored experts", n_ok);
+        init_split();
+    }
+
+    // GGML_MOE_GPU_TOP=N: each layer of a batched ubatch (GGML_MOE_CPU_BATCH) of at least GGML_MOE_GPU_TOP_MIN tokens (default 256)
+    // splits its experts: up to N with the most tokens go to the device, as many as balance the copies against the pool
+    // (ggml_internal_moe_split). MEASURED NemoChonk Flash with a fixed N (cost 0): the copies are the limit, N 48 / 64 / 96 / 128:
+    // 2000 tokens 618 / 539 / 424 / 343 t/s, 4096 758 / 786 / 718 / 616 (all pool: 371 and 424); 512 tokens with N 64: 234 -> 165
+    // splits its experts: the device copies the N with the most tokens to staging slots and computes them while the pool computes
+    // the others (build_experts_split). The staging slots are their own memory: the cache keeps its experts for generation.
+    int32_t split_top  = 0;
+    int64_t split_min  = 256;
+    int32_t split_cost = 0; // copying one expert, in host pairs x16 (GGML_MOE_GPU_TOP_COST)
+    int32_t split_dev = -1;
+    ggml_context_ptr        split_ctx;
+    ggml_backend_buffer_ptr split_buf;
+    std::vector<ggml_tensor *> split_staging; // one per position in layer::experts (gate and up can have the same shape), [ne0, ne1, split_top]
+    mutable int32_t split_il = -1;            // the layer being built with the staging slots (get_experts returns them)
+
+    void init_split() {
+        split_top = std::max(0, moe_cpu::moe_cpu_server::env_int("GGML_MOE_GPU_TOP", 0));
+        split_min = std::max(1, moe_cpu::moe_cpu_server::env_int("GGML_MOE_GPU_TOP_MIN", 256));
+        // ~150: MXFP4 (0.53 bytes per weight) x the pool's ~3.5 TMAC/s / ~12.5 GB/s over PCIe 3.0 x16; 0 = always GGML_MOE_GPU_TOP
+        const char * c = getenv("GGML_MOE_GPU_TOP_COST");
+        split_cost = (int32_t) std::lround(16.0*(c && *c ? std::max(0.0, atof(c)) : 150.0));
+        if (split_top == 0 || hp.batch_max == 0 || hp.base == nullptr) {
+            split_top = 0;
+            return;
+        }
+        for (const group & g : groups) {
+            if (g.n_slots > 0) {
+                split_dev = g.id;
+                break;
+            }
+        }
+        // the experts of the first cached layer; a layer whose experts differ in number, type or shape is not split (get_staging)
+        std::vector<const ggml_tensor *> shapes;
+        for (const layer & l : layers) {
+            if (l.ig >= 0 && !l.experts.empty()) {
+                shapes.assign(l.experts.begin(), l.experts.end());
+                break;
+            }
+        }
+        if (split_dev < 0 || shapes.empty()) {
+            split_top = 0;
+            return;
+        }
+        split_ctx = init_ctx(shapes.size());
+        for (const ggml_tensor * w : shapes) {
+            split_staging.push_back(ggml_new_tensor_3d(split_ctx.get(), w->type, w->ne[0], w->ne[1], split_top));
+        }
+        split_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(split_ctx.get(), devices[split_dev].buft));
+        if (!split_buf) {
+            LLAMA_LOG_WARN("%s: GGML_MOE_GPU_TOP=%d: no memory for the staging slots, no split\n", __func__, split_top);
+            split_staging.clear();
+            split_top = 0;
+            return;
+        }
+        LLAMA_LOG_INFO("%s: ubatches of %lld+ tokens: the device computes up to %d experts with the most tokens of each layer, as many "
+            "as balance the copies (one costs %.1f pairs) against the CPU pool (%.2f MiB of staging slots, GGML_MOE_GPU_TOP)\n", __func__,
+            (long long) split_min, split_top, split_cost/16.0, ggml_backend_buffer_get_size(split_buf.get())/1024.0/1024.0);
+    }
+
+    // the staging slots of w, expert tensor ip of layer il; nullptr if its shape differs from what they were made for
+    ggml_tensor * get_staging(const ggml_tensor * w, int32_t il) const {
+        if (il < 0 || il >= (int32_t) layers.size()) {
+            return nullptr;
+        }
+        const auto & ex = layers[il].experts;
+        const size_t ip = std::find(ex.begin(), ex.end(), w) - ex.begin();
+        if (ip >= ex.size() || ip >= split_staging.size() || ex.size() != split_staging.size()) {
+            return nullptr;
+        }
+        ggml_tensor * t = split_staging[ip];
+        return t->type == w->type && t->ne[0] == w->ne[0] && t->ne[1] == w->ne[1] && t->nb[2] == w->nb[2] ? t : nullptr;
+    }
+
+    const host_part::part * get_split_part(int32_t il, int64_t n_used, int64_t n_in, int64_t n_out, int64_t n_tok) {
+        auto & res = hp.sparts[((int64_t) il << 32) | n_tok];
+        if (!res) {
+            res = std::make_unique<host_part::part>();
+            res->cache  = this;
+            res->il     = il;
+            res->n_used = n_used;
+            res->n_in   = n_in;
+            res->n_out  = n_out;
+            res->batch  = true;
+            res->sum    = true;
+            res->split  = true;
+            res->n_tok  = n_tok;
+        }
+        return res.get();
     }
 
     // the threads of the context for a graph of n_tokens tokens, as llama_context::graph_compute picks them
@@ -2130,17 +2226,17 @@ struct llama_moe_cache::impl {
         }
 
         if (p.batch) {
-            // the call's ids are the selected experts, all >= 0: count = n_used*n_tokens
-            const int64_t n_ids    = count;
-            const int64_t n_tokens = n_ids/p.n_used;
-            GGML_ASSERT(n_tokens*p.n_used == n_ids && n_tokens <= std::max(max_in_graph, hp.batch_max));
+            // the call's ids are the selected experts, all >= 0: count = n_used*n_tokens; a split part has -1 for the device's
+            const int64_t n_tokens = p.split ? p.n_tok : count/p.n_used;
+            const int64_t n_ids    = n_tokens*p.n_used;
+            GGML_ASSERT((p.split || n_ids == count) && n_tokens <= std::max(max_in_graph, hp.batch_max));
             const size_t  size_ids = GGML_PAD(n_ids*sizeof(int32_t), 64);
             const int32_t * ids    = (const int32_t *) (hp.base + 64);
             const float   * wts    = p.sum ? (const float *) (hp.base + 64 + size_ids) : nullptr; // the second argument
             const float   * input  = (const float *) (hp.base + 64 + 2*size_ids);
             float         * result = (float *) (hp.base + hp.off_result);
             hp.srv->serve_batch(p.il, ids, (int) p.n_used, (int) n_tokens, input, p.n_in, result, p.n_out, wts);
-            hp.n_cpu.fetch_add(n_ids);
+            hp.n_cpu.fetch_add(count);
             // GGML_MOE_CPU_BATCH_CHECK=1: the first tokens again through the per-token jobs, which must give the same rows
             static const bool check = moe_cpu::moe_cpu_server::env_int("GGML_MOE_CPU_BATCH_CHECK", 0) != 0;
             if (check) {
@@ -2611,6 +2707,9 @@ struct llama_moe_cache::impl {
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const {
+        if (split_il >= 0 && il == split_il) {
+            return get_staging(w, il);
+        }
         const binding * pb = find_binding(w, il);
         return pb != nullptr ? get_experts(*pb) : nullptr;
     }
@@ -3460,6 +3559,80 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+}
+
+ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+        ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights,
+        llama_moe_cache_build_experts_t build, void * user_data) const {
+    impl & P = *pimpl;
+    const int32_t il    = lookup.il;
+    const int64_t n_used = selected_experts->ne[0];
+    const int64_t n_tok  = selected_experts->ne[1];
+    if (P.split_top <= 0 || !lookup.host_all || n_tok < P.split_min || weights == nullptr || weights->type != GGML_TYPE_F32 ||
+            ggml_nelements(weights) != ggml_nelements(selected_experts) || il < 0 || il >= (int32_t) P.layers.size()) {
+        return nullptr;
+    }
+    for (const ggml_tensor * w : P.layers[il].experts) {
+        if (P.get_staging(w, il) == nullptr || g.get_weight_scale(w) != nullptr || g.get_input_scale(w) != nullptr) {
+            return nullptr;
+        }
+    }
+    ggml_context * ctx = g.ctx0;
+    ggml_backend_t be  = P.backend(il);
+    ggml_tensor * input = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
+    ggml_tensor * sel   = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx, selected_experts);
+    ggml_tensor * w     = ggml_reshape_2d(ctx, ggml_is_contiguous(weights) ? weights : ggml_cont(ctx, weights), n_used, n_tok);
+    const int64_t n_out = P.hp.srv->layers[il].down->ne[1];
+    const int64_t n_ids = n_used*n_tok;
+    const int64_t N     = P.split_top;
+
+    // the split: the copies to the staging slots, then the device's slots, then the host's experts
+    const int64_t n_planes = 2 + (2*n_ids + N - 1)/N;
+    ggml_tensor * split = ggml_custom_4d(ctx, GGML_TYPE_I32, N, n_planes, 1, 1, &sel, 1, nullptr, 1, const_cast<char *>("ggml_internal_moe_split"));
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) P.hp.srv->layers[il].down->ne[2];
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) N;
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 2] = P.split_cost;
+    if (!ggml_backend_supports_op(be, split)) {
+        return nullptr;
+    }
+    ggml_backend_sched_set_tensor_backend(g.sched, split, be);
+    g.cb(split, "ffn_moe_split", il);
+
+    // the host first, so that the pool computes its experts while the device copies and computes the others
+    ggml_tensor * host_ids = ggml_view_2d(ctx, split, n_used, n_tok, n_used*sizeof(int32_t), (2*N + n_ids)*sizeof(int32_t));
+    const auto * part = P.hp.base != nullptr ? P.get_split_part(il, n_used, input->ne[0], n_out, n_tok) : nullptr;
+    ggml_tensor * ticket = P.build_host_call(ctx, host_ids, w, input, part);
+    ggml_backend_sched_set_tensor_backend(g.sched, ticket, be);
+    g.cb(ticket, "ffn_moe_host_call", il);
+    ggml_build_forward_expand(g.gf, ticket);
+
+    // the copies, each passes the split on: the matmuls take their slots from the last one
+    ggml_tensor * filled = split;
+    for (ggml_tensor * we : P.layers[il].experts) {
+        filled = P.build_fill(ctx, we, P.get_staging(we, il), filled);
+        ggml_backend_sched_set_tensor_backend(g.sched, filled, be);
+    }
+    ggml_build_forward_expand(g.gf, filled);
+    ggml_tensor * dev_ids = ggml_view_2d(ctx, filled, n_used, n_tok, n_used*sizeof(int32_t), 2*N*sizeof(int32_t));
+
+    P.split_il = il;
+    ggml_tensor * experts = build(cur, selected_experts, dev_ids, true, user_data); // zero rows for the host's experts
+    P.split_il = -1;
+
+    // the device's weighted sum, as build_moe_ffn sums, then the host's added to it
+    experts = ggml_mul(ctx, experts, weights);
+    ggml_tensor * sum = nullptr;
+    for (int64_t k = 0; k < n_used; ++k) {
+        ggml_tensor * v = ggml_view_2d(ctx, experts, n_out, n_tok, experts->nb[2], k*experts->nb[1]);
+        sum = sum == nullptr ? v : ggml_add(ctx, sum, v);
+    }
+    if (n_used == 1) {
+        sum = ggml_cont(ctx, sum);
+    }
+    ggml_tensor * rows = ggml_cont(ctx, ggml_view_2d(ctx, sel, 1, n_tok, sel->nb[1], 0));
+    ggml_tensor * res  = P.build_host_add(ctx, sum, ticket, rows, w, input);
+    ggml_backend_sched_set_tensor_backend(g.sched, res, be);
+    return res;
 }
 
 ggml_tensor * llama_moe_cache::build_experts_sum(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,

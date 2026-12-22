@@ -57,6 +57,111 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
 }
 
+// ggml_internal_moe_split: split the selected experts of a large ubatch between the device and the host by their tokens:
+// the experts with the most tokens (ties: the lower index) are copied to staging slots and computed on the device, the others on
+// the host. An expert costs the same bytes to copy whatever its tokens, so these give the device the most work per byte.
+// How many: n in [0, n_top] that minimizes max(n*cost, the pairs left to the host), cost = what copying one expert takes in
+// host pairs (bytes per weight x host MAC rate / bus bandwidth, the same for any expert size); cost 0: always n_top
+// args:   ids I32 [n_used, n_tokens], in [0, n_expert) or -1
+// params: n_expert, n_top, cost in 1/16 pairs
+// dst:    I32, contiguous, at least 2*n_top + 2*n_ids elements, with ne[0] = n_top:
+//         [0, n_top) slot k (= k), [n_top, 2*n_top) the expert to copy to slot k or -1 (the fills of ggml_internal_cache_fill),
+//         then [n_ids] the slot of each selected expert if the device computes it, else -1,
+//         then [n_ids] the expert if the host computes it, else -1
+#define CUDA_MOE_SPLIT_MAX_EXPERT 2048
+#define CUDA_MOE_SPLIT_BLOCK_SIZE 1024
+
+static __global__ void moe_split(const int32_t * ids_ptr, int32_t * dst_ptr, const int n_ids, const int n_expert, const int n_top, const int cost16) {
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    __shared__ int cnt [CUDA_MOE_SPLIT_MAX_EXPERT];
+    __shared__ int slot[CUDA_MOE_SPLIT_MAX_EXPERT];
+    __shared__ int by_rank[CUDA_MOE_SPLIT_MAX_EXPERT];
+    __shared__ int n_dev;
+
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        cnt[e] = 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
+        const int e = ids[i];
+        if (e >= 0 && e < n_expert) {
+            atomicAdd(&cnt[e], 1);
+        }
+    }
+    __syncthreads();
+    // the rank of each expert by its tokens: deterministic, no sort
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        const int c = cnt[e];
+        int rank = 0;
+        for (int f = 0; f < n_expert; ++f) {
+            const int cf = cnt[f];
+            rank += cf > c || (cf == c && f < e);
+        }
+        slot[e]       = rank;
+        by_rank[rank] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int64_t total = 0;
+        for (int r = 0; r < n_expert; ++r) {
+            total += by_rank[r];
+        }
+        int     best   = cost16 == 0 ? n_top : 0;
+        int64_t best_t = cost16 == 0 ? 0 : 16*total;
+        int64_t top    = 0;
+        for (int n = 1; n <= n_top && n <= n_expert && cost16 > 0; ++n) {
+            top += by_rank[n - 1];
+            const int64_t t = max((int64_t) n*cost16, 16*(total - top));
+            if (t < best_t) {
+                best_t = t;
+                best   = n;
+            }
+        }
+        n_dev = best;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        slot[e] = cnt[e] > 0 && slot[e] < n_dev ? slot[e] : -1;
+    }
+    for (int k = threadIdx.x; k < n_top; k += blockDim.x) {
+        dst[k]         = k;
+        dst[n_top + k] = -1;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        if (slot[e] >= 0) {
+            dst[n_top + slot[e]] = e;
+        }
+    }
+    int32_t * dev  = dst + 2*n_top;
+    int32_t * host = dev + n_ids;
+    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
+        const int e = ids[i];
+        const int s = e >= 0 && e < n_expert ? slot[e] : -1;
+        dev[i]  = s;
+        host[i] = e >= 0 && s < 0 ? e : -1;
+    }
+}
+
+static bool ggml_cuda_internal_moe_split_supported(const ggml_tensor * op) {
+    const ggml_tensor * ids = op->src[0];
+    const int32_t n_expert = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int32_t n_top    = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    return ids != nullptr && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) &&
+        op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) && op->ne[0] == n_top &&
+        n_expert > 0 && n_expert <= CUDA_MOE_SPLIT_MAX_EXPERT && n_top > 0 &&
+        ggml_nelements(op) >= 2*(int64_t) n_top + 2*ggml_nelements(ids);
+}
+
+static void ggml_cuda_internal_moe_split(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ids = dst->src[0];
+    moe_split<<<1, CUDA_MOE_SPLIT_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) ids->data, (int32_t *) dst->data,
+        (int) ggml_nelements(ids), dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
+        dst->op_params[GGML_INTERNAL_OP_PARAMS + 2]);
+}
+
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
 // its state is in tensors that the ops update in place:
 //   map      I32 [n_expert, n_layer]: slot of each expert, -1 if not cached
@@ -1361,6 +1466,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_moe_split",    ggml_cuda_internal_moe_split_supported,    ggml_cuda_internal_moe_split    },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
