@@ -482,7 +482,43 @@ struct moe_cpu_bjob {
     // moe_g32_tile for both projections (needs k_up and k_down, and every node's rows in whole 32-row groups):
     // items are (expert, 32-row group), and step 1 quantizes h itself (a group of up rows = one Q8_0 block of h)
     bool k_g = false;
+    const float * x    = nullptr; // k_g: the F32 input [n_tok][x_ld], quantized into xq by step 0 of the job
+    int64_t       x_ld = 0;
+    int           n_tok = 0;
+    // k_g, weighted sum: step 4 writes out_sum[t][n_out] = sum over k of w[t][k] * the row of pair pidx[t][k]
+    // (the pairs' rows are then a private buffer, not the host memory the device reads)
+    const float *    w       = nullptr;
+    float *          out_sum = nullptr;
+    int              n_used  = 0;
+    int64_t          n_out   = 0;
+    std::vector<int> pidx;        // [n_tok][n_used], -1 for a skipped id
+    uint64_t         gen4    = 0; // generation of step 4's barrier: weighted-sum jobs posted so far
+    // k_g: the next chunk of items of steps 1 and 3 on each node (dynamic split), reset before each job
+    struct alignas(64) chunk_ctr { std::atomic<int> v { 0 }; };
+    chunk_ctr next1[8], next3[8];
 };
+
+// out[i] = sum over k of w[k] * rows[k][i], in the order of k as the graph adds them (mul, then add); memory-bound,
+// plain loops that the compiler vectorizes
+inline void moe_wsum_rows(float * out, const float * const * rows, const float * w, int n_rows, int64_t n) {
+    bool first = true;
+    for (int k = 0; k < n_rows; ++k) {
+        const float * r = rows[k];
+        if (r == nullptr) {
+            continue;
+        }
+        const float wk = w[k];
+        if (first) {
+            for (int64_t i = 0; i < n; ++i) { out[i] = r[i]*wk; }
+        } else {
+            for (int64_t i = 0; i < n; ++i) { out[i] += r[i]*wk; }
+        }
+        first = false;
+    }
+    if (first) {
+        std::fill(out, out + n, 0.0f);
+    }
+}
 
 // One async CPU-miss job: the whole FFN of the missed experts of ONE token in one layer, reduced
 // with the router weights into out[n_embd]. Two phases and ONE barrier:
@@ -600,6 +636,8 @@ struct moe_cpu_pool {
     alignas(64) std::atomic<uint64_t> bar_gen   { 0 };  // = g once all arrived; barrier waiters spin here
     alignas(64) std::atomic<uint64_t> arrived2  { 0 };  // arrivals after the parallel quantize
     alignas(64) std::atomic<uint64_t> bar2_gen  { 0 };
+    alignas(64) std::atomic<uint64_t> arrived4  { 0 };  // batched weighted-sum jobs only: arrivals before step 4
+    alignas(64) std::atomic<uint64_t> bar4_gen  { 0 };
     alignas(64) std::atomic<uint64_t> finished  { 0 };  // phase 2 completions (RMW only)
     alignas(64) std::atomic<uint64_t> done_gen  { 0 };  // = g once all finished; the poster spins here
     alignas(64) std::atomic<uint64_t> t_done    { 0 };
@@ -871,6 +909,9 @@ struct moe_cpu_pool {
 
     // batched jobs: when thread 0 started, and when the two barriers opened (for stats)
     alignas(64) std::atomic<uint64_t> bt0 { 0 }, bt1 { 0 }, bt2 { 0 };
+    // batched jobs with moe_g32_tile: each thread's busy time in steps 1 and 3 of the last job (for stats)
+    struct alignas(64) busy_ns { uint64_t s1 = 0, s3 = 0; };
+    std::vector<busy_ns> bbusy;
 
     // thread k of K's share of the items (expert e, unit u < nu) of a batched job, split by cost (pairs of e + 1 per
     // unit): fn(e, u0, u1) for each expert's run of units
@@ -902,9 +943,23 @@ struct moe_cpu_pool {
         }
     }
 
+    // the items (expert e, unit u < nu) of a batched job in K*16 chunks of about equal cost (pairs of e + row cost per
+    // unit), taken in order by the node's K threads from ctr: fn(e, u0, u1) for each expert's run of units of a chunk.
+    // A static split by cost left the slowest thread 13-17% behind the mean (NemoChonk Flash, ~800-token ubatches).
+    template <typename F> static void batch_dyn(const moe_cpu_bjob & b, int nu, int K, std::atomic<int> & ctr, F && fn) {
+        if (nu <= 0) {
+            return;
+        }
+        const int n_chunks = 16*K;
+        for (int c = ctr.fetch_add(1, std::memory_order_relaxed); c < n_chunks; c = ctr.fetch_add(1, std::memory_order_relaxed)) {
+            batch_share(b, nu, c, n_chunks, fn);
+        }
+    }
+
 #if defined(MOE_CPU_X86_DISPATCH)
-    // the batched job with moe_g32_tile (b.k_g): items (expert, 32-row group) in both steps; step 1 quantizes each
-    // group's 32 values of h (one Q8_0 block) into hq, so there is no F32 h and step 2 is empty
+    // the batched job with moe_g32_tile (b.k_g): step 0 quantizes the input of every token (split by token), then
+    // items (expert, 32-row group) in steps 1 and 3; step 1 quantizes each group's 32 values of h (one Q8_0 block)
+    // into hq, so there is no F32 h
     void run_batch_g(const moe_cpu_bjob & b, int ith, uint64_t my_gen) {
         int nd, k, K;
         thread_place(b.shard, b.n_nodes, ith, nd, k, K);
@@ -918,11 +973,27 @@ struct moe_cpu_pool {
         uint8_t * scr1 = scr0 + sb;
         constexpr int TT = moe_g32_tok;
 
+        // step 0: the input of tokens [t0, t1), quantized to q8g
+        {
+            const int t0 = (int) ((int64_t) b.n_tok * ith / n_threads);
+            const int t1 = (int) ((int64_t) b.n_tok * (ith + 1) / n_threads);
+            for (int t = t0; t < t1; ++t) {
+                const float * xt = b.x + (size_t) t*b.x_ld;
+                uint8_t * dst = (uint8_t *) b.xq + (size_t) t*b.xq_bytes;
+                for (int64_t q = 0; q < b.n_embd/32; ++q) {
+                    moe_q8g_quant32(xt + q*32, b.n_embd, q, dst);
+                }
+            }
+        }
+        barrier(arrived, bar_gen, my_gen);
+        if (ith == 0) { bt1.store(moe_now_ns(), std::memory_order_relaxed); }
+
+        const uint64_t tb1 = moe_now_ns();
         // step 1: this node's up (and gate) rows, by 32-row group -> h -> hq
         {
             const int f0 = b.shard ? moe_shard_lo(b.n_ff, nd, b.n_nodes)     : 0;
             const int f1 = b.shard ? moe_shard_lo(b.n_ff, nd + 1, b.n_nodes) : b.n_ff;
-            batch_share(b, (f1 - f0) / 32, k, K, [&](int e, int u0, int u1) {
+            batch_dyn(b, (f1 - f0) / 32, K, const_cast<moe_cpu_bjob &>(b).next1[nd].v, [&](int e, int u0, int u1) {
                 const int p0 = b.off[e], np = b.off[e + 1] - p0;
                 const uint8_t * wu = b.up  [nd*b.n_exp + e];
                 const uint8_t * wg = b.gate[nd*b.n_exp + e];
@@ -968,17 +1039,17 @@ struct moe_cpu_pool {
                 }
             });
         }
-        barrier(arrived, bar_gen, my_gen);
-        if (ith == 0) { bt1.store(moe_now_ns(), std::memory_order_relaxed); }
-        barrier(arrived2, bar2_gen, my_gen);   // no step 2; keeps the monotonic counters in step
+        const uint64_t te1 = moe_now_ns();
+        barrier(arrived2, bar2_gen, my_gen);
         if (ith == 0) { bt2.store(moe_now_ns(), std::memory_order_relaxed); }
 
+        const uint64_t tb3 = moe_now_ns();
         // step 3: this node's output rows, by 32-row group of every expert
         {
             const int nl = (b.n_embd + 15) / 16;
             const int R0 = b.shard ? std::min(b.n_embd, moe_shard_lo(nl, nd, b.n_nodes) * 16)     : 0;
             const int R1 = b.shard ? std::min(b.n_embd, moe_shard_lo(nl, nd + 1, b.n_nodes) * 16) : b.n_embd;
-            batch_share(b, (R1 - R0) / 32, k, K, [&](int e, int u0, int u1) {
+            batch_dyn(b, (R1 - R0) / 32, K, const_cast<moe_cpu_bjob &>(b).next3[nd].v, [&](int e, int u0, int u1) {
                 const int p0 = b.off[e], np = b.off[e + 1] - p0;
                 const uint8_t * wd = b.down[nd*b.n_exp + e];
                 for (int u = u0; u < u1; ++u) {
@@ -997,6 +1068,25 @@ struct moe_cpu_pool {
                     }
                 }
             });
+        }
+        if ((size_t) ith < bbusy.size()) {
+            bbusy[ith].s1 = te1 - tb1;
+            bbusy[ith].s3 = moe_now_ns() - tb3;
+        }
+
+        // step 4 (weighted sum): tokens [t0, t1), each the sum of its pairs' rows with the router weights
+        if (b.out_sum != nullptr) {
+            barrier(arrived4, bar4_gen, b.gen4);
+            const int t0 = (int) ((int64_t) b.n_tok * ith / n_threads);
+            const int t1 = (int) ((int64_t) b.n_tok * (ith + 1) / n_threads);
+            const float * rows[64];
+            for (int t = t0; t < t1; ++t) {
+                for (int k = 0; k < b.n_used; ++k) {
+                    const int p = b.pidx[(size_t) t*b.n_used + k];
+                    rows[k] = p < 0 ? nullptr : b.pout[p];
+                }
+                moe_wsum_rows(b.out_sum + (size_t) t*b.n_out, rows, b.w + (size_t) t*b.n_used, b.n_used, b.n_out);
+            }
         }
     }
 #endif
@@ -1469,6 +1559,7 @@ struct moe_cpu_server {
         std::vector<int> cnt, slot, fill;
         std::vector<uint8_t> xq, hq;
         std::vector<float> hf;
+        std::vector<float> prow; // weighted sum: the rows of the pairs
         // n bytes of v from a 64-byte boundary
         static uint8_t * aligned(std::vector<uint8_t> & v, size_t n) {
             v.resize(n + 64);
@@ -1480,7 +1571,13 @@ struct moe_cpu_server {
     size_t   n_calls = 0, n_jobs = 0, n_miss = 0;
     uint64_t ns = 0;
     size_t   n_bcalls = 0, n_btok = 0, n_bpair = 0, n_bexp = 0;
+    uint64_t n_sum_jobs = 0; // batched weighted-sum jobs posted (the generation of the pool's step-4 barrier)
+    // pairs of the 64 and 128 experts with the most tokens in each batched call (how much of the work the fewest weights hold)
+    size_t   n_btop64 = 0, n_btop128 = 0;
     uint64_t bns = 0, bns_prep = 0, bns_s1 = 0, bns_s2 = 0, bns_s3 = 0;
+    // moe_g32_tile jobs: per-thread busy time in steps 1 and 3, mean over threads and max, summed over calls
+    size_t   n_gcalls = 0;
+    uint64_t gns_s1_mean = 0, gns_s1_max = 0, gns_s3_mean = 0, gns_s3_max = 0;
 
     static int env_int(const char * name, int def) {
         const char * v = getenv(name);
@@ -1706,7 +1803,9 @@ struct moe_cpu_server {
 
     // every routed expert of a ubatch of n_tokens tokens in layer il, as ONE batched job (moe_cpu_bjob)
     // ids: [n_used, n_tokens], -1 to skip; x: [n_in, n_tokens]; out: [n_out, n_used, n_tokens], rows of skipped ids untouched
-    void serve_batch(int il, const int32_t * ids, int n_used, int n_tokens, const float * x, int64_t n_in, float * out, int64_t n_out) {
+    // w != nullptr: out is [n_out, n_tokens], each token's rows summed with its router weights w [n_used, n_tokens]
+    void serve_batch(int il, const int32_t * ids, int n_used, int n_tokens, const float * x, int64_t n_in, float * out, int64_t n_out,
+            const float * w = nullptr) {
         const uint64_t t0 = moe_now_ns();
         const layer & l = layers[il];
         moe_cpu_bjob & b = bat.job;
@@ -1733,11 +1832,27 @@ struct moe_cpu_server {
             }
         }
         b.n_pair = b.off.back();
+        {
+            std::vector<int> c(bat.cnt.begin() + 1, bat.cnt.end());
+            const size_t m = std::min<size_t>(128, c.size());
+            std::partial_sort(c.begin(), c.begin() + m, c.end(), std::greater<int>());
+            for (size_t i = 0; i < m; ++i) {
+                n_btop64  += i < 64 ? c[i] : 0;
+                n_btop128 += c[i];
+            }
+        }
         if (b.n_pair == 0) {
+            if (w != nullptr) {
+                memset(out, 0, (size_t) n_tokens*n_out*sizeof(float));
+            }
             return;
         }
         b.ptok.resize(b.n_pair);
         b.pout.resize(b.n_pair);
+        b.pidx.assign(w != nullptr ? (size_t) n_tokens*n_used : 0, -1);
+        if (w != nullptr) {
+            bat.prow.resize((size_t) b.n_pair*n_out);
+        }
         bat.fill.assign(b.off.begin(), b.off.end() - 1);
         for (int t = 0; t < n_tokens; ++t) {
             for (int k = 0; k < n_used; ++k) {
@@ -1747,14 +1862,15 @@ struct moe_cpu_server {
                 }
                 const int p = bat.fill[bat.slot[e]]++;
                 b.ptok[p] = t;
-                b.pout[p] = out + ((size_t) t*n_used + k)*n_out;
+                if (w != nullptr) {
+                    b.pidx[(size_t) t*n_used + k] = p;
+                    b.pout[p] = bat.prow.data() + (size_t) p*n_out;
+                } else {
+                    b.pout[p] = out + ((size_t) t*n_used + k)*n_out;
+                }
             }
         }
-        b.cost.resize(b.n_exp + 1);
-        b.cost[0] = 0;
-        for (int e = 0; e < b.n_exp; ++e) {
-            b.cost[e + 1] = b.cost[e] + (b.off[e + 1] - b.off[e]) + 1;
-        }
+
 
         // weights of each expert on each node
         b.shard   = !shard.empty();
@@ -1791,20 +1907,24 @@ struct moe_cpu_server {
                     std::min(n_embd, moe_shard_lo(nl, nd, b.n_nodes) * 16) % 32 == 0 &&
                     std::min(n_embd, moe_shard_lo(nl, nd + 1, b.n_nodes) * 16) % 32 == 0;
         }
+        // step 1/3 cost of an item = pairs + what reading (old kernel) or unpacking (tiled kernel, MEASURED: as much as
+        // ~13 pairs, bench-gemm-mxfp4 at 8 vs 80 tokens per expert) its rows costs; with +1, threads that drew many
+        // experts of few tokens ran 22-29% longer than the mean (DeepSeek V4.1 Flash, 690-token average ubatches)
+        const int64_t row_cost = b.k_g ? 13 : 1;
+        b.cost.resize(b.n_exp + 1);
+        b.cost[0] = 0;
+        for (int e = 0; e < b.n_exp; ++e) {
+            b.cost[e + 1] = b.cost[e] + (b.off[e + 1] - b.off[e]) + row_cost;
+        }
         b.xq_bytes = b.k_g ? moe_q8g_bytes(n_embd) : b.k_up ? moe_q8p_bytes(n_embd) : ggml_row_size(vt_up, n_embd);
         uint8_t * xq = bat.aligned(bat.xq, b.xq_bytes*n_tokens);
         std::vector<uint8_t> q8(ggml_row_size(vt_up, n_embd));
         for (int t = 0; t < n_tokens; ++t) {
             uint8_t * dst = xq + (size_t) t*b.xq_bytes;
             const float * xt = x + (size_t) t*n_in;
-#if defined(MOE_CPU_X86_DISPATCH)
             if (b.k_g) {
-                for (int64_t q = 0; q < n_embd/32; ++q) {
-                    moe_q8g_quant32(xt + q*32, n_embd, q, dst);
-                }
-                continue;
+                break;  // step 0 of the job quantizes the input
             }
-#endif
             if (b.k_up) {
                 ggml_get_type_traits_cpu(vt_up)->from_float(xt, q8.data(), n_embd);
                 for (int64_t q = 0; q < n_embd/32; ++q) {
@@ -1831,6 +1951,17 @@ struct moe_cpu_server {
             bat.hf.resize((size_t) b.n_pair*n_ff);
         }
         b.xq      = xq;
+        b.x       = x;
+        b.x_ld    = n_in;
+        b.n_tok   = n_tokens;
+        b.w       = w;
+        b.n_used  = n_used;
+        b.n_out   = n_out;
+        b.out_sum = w != nullptr && b.k_g ? out : nullptr;
+        if (b.out_sum != nullptr) {
+            GGML_ASSERT(n_used <= 64);
+            b.gen4 = ++n_sum_jobs;
+        }
         b.hf      = b.k_g ? nullptr : bat.hf.data();
         b.hq      = bat.aligned(bat.hq, b.hq_row*b.n_pair);
         b.vd_gate = tr_gate->vec_dot;
@@ -1842,10 +1973,36 @@ struct moe_cpu_server {
         bat.carrier.batch  = &b;
         bat.carrier.n_miss = 1;
         bat.carrier.mode   = 2;
+        if (pool->bbusy.size() < (size_t) pool->n_threads) {
+            pool->bbusy.resize(pool->n_threads);
+        }
+        for (auto & c : b.next1) { c.v.store(0, std::memory_order_relaxed); }
+        for (auto & c : b.next3) { c.v.store(0, std::memory_order_relaxed); }
         const uint64_t tp = moe_now_ns();
         pool->post(&bat.carrier);
         pool->wait(pool->posted);
         const uint64_t te = moe_now_ns();
+        if (b.k_g) {
+            uint64_t s1 = 0, s3 = 0, m1 = 0, m3 = 0;
+            for (int i = 0; i < pool->n_threads; ++i) {
+                s1 += pool->bbusy[i].s1; m1 = std::max(m1, pool->bbusy[i].s1);
+                s3 += pool->bbusy[i].s3; m3 = std::max(m3, pool->bbusy[i].s3);
+            }
+            n_gcalls++;
+            gns_s1_mean += s1 / pool->n_threads; gns_s1_max += m1;
+            gns_s3_mean += s3 / pool->n_threads; gns_s3_max += m3;
+        }
+        // the old kernel's job has no step 4: the sum here
+        if (w != nullptr && !b.k_g) {
+            std::vector<const float *> rows(n_used);
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int k = 0; k < n_used; ++k) {
+                    const int p = b.pidx[(size_t) t*n_used + k];
+                    rows[k] = p < 0 ? nullptr : b.pout[p];
+                }
+                moe_wsum_rows(out + (size_t) t*n_out, rows.data(), w + (size_t) t*n_used, n_used, n_out);
+            }
+        }
         bns_prep += tp - t0;
         bns_s1   += pool->bt1.load() - pool->bt0.load();
         bns_s2   += pool->bt2.load() - pool->bt1.load();
