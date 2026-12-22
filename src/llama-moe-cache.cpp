@@ -1144,6 +1144,9 @@ struct llama_moe_cache::impl {
             // n_ids and n_result follow from the count of the call
             bool    batch    = false;
             int64_t n_out    = 0;
+            // a batched part that returns the router-weighted sum of each token (build_experts_sum): the call's second
+            // argument is the weights, and the result is [n_out, n_tokens]
+            bool    sum      = false;
         };
 
         bool    ok = false;
@@ -1764,8 +1767,14 @@ struct llama_moe_cache::impl {
             const auto & sv = *hp.srv;
             LLAMA_LOG_INFO("llama_moe_cache: batched pool: %zu layer calls, %.1f tokens and %.1f experts per call, %.2f tokens per expert, %.1f ms per call\n",
                 sv.n_bcalls, (double) sv.n_btok/sv.n_bcalls, (double) sv.n_bexp/sv.n_bcalls, (double) sv.n_bpair/std::max<size_t>(1, sv.n_bexp), sv.bns/1e6/sv.n_bcalls);
-            LLAMA_LOG_INFO("llama_moe_cache: batched pool per call: prep %.2f ms, up %.2f ms, quantize %.2f ms, down %.2f ms\n",
+            LLAMA_LOG_INFO("llama_moe_cache: batched pool per call: prep %.2f ms, step 1 %.2f ms, step 2 %.2f ms, step 3 %.2f ms (old kernel: up, quantize h, down; tiled: quantize x, up, down)\n",
                 sv.bns_prep/1e6/sv.n_bcalls, sv.bns_s1/1e6/sv.n_bcalls, sv.bns_s2/1e6/sv.n_bcalls, sv.bns_s3/1e6/sv.n_bcalls);
+            LLAMA_LOG_INFO("llama_moe_cache: batched pool: the 64 / 128 experts with the most tokens of a call hold %.1f%% / %.1f%% of its pairs\n",
+                100.0*sv.n_btop64/std::max<size_t>(1, sv.n_bpair), 100.0*sv.n_btop128/std::max<size_t>(1, sv.n_bpair));
+            if (sv.n_gcalls > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: batched pool per call, thread busy time: up mean %.2f ms max %.2f ms, down mean %.2f ms max %.2f ms\n",
+                    sv.gns_s1_mean/1e6/sv.n_gcalls, sv.gns_s1_max/1e6/sv.n_gcalls, sv.gns_s3_mean/1e6/sv.n_gcalls, sv.gns_s3_max/1e6/sv.n_gcalls);
+            }
         }
         hp.srv.reset();
         hp.backend.reset();
@@ -1977,8 +1986,11 @@ struct llama_moe_cache::impl {
             il < (int32_t) layers.size() && layers[il].ig >= 0 && groups[layers[il].ig].dev.ok;
     }
 
-    const host_part::part * get_batch_part(int32_t il, int64_t n_used, int64_t n_in, int64_t n_out) {
+    const host_part::part * get_batch_part(int32_t il, int64_t n_used, int64_t n_in, int64_t n_out, bool sum = false) {
         auto & res = hp.bparts[il];
+        if (res && res->sum != sum) {
+            res.reset();
+        }
         if (!res) {
             res = std::make_unique<host_part::part>();
             res->cache  = this;
@@ -1987,6 +1999,7 @@ struct llama_moe_cache::impl {
             res->n_in   = n_in;
             res->n_out  = n_out;
             res->batch  = true;
+            res->sum    = sum;
         }
         return res.get();
     }
@@ -2123,9 +2136,10 @@ struct llama_moe_cache::impl {
             GGML_ASSERT(n_tokens*p.n_used == n_ids && n_tokens <= std::max(max_in_graph, hp.batch_max));
             const size_t  size_ids = GGML_PAD(n_ids*sizeof(int32_t), 64);
             const int32_t * ids    = (const int32_t *) (hp.base + 64);
+            const float   * wts    = p.sum ? (const float *) (hp.base + 64 + size_ids) : nullptr; // the second argument
             const float   * input  = (const float *) (hp.base + 64 + 2*size_ids);
             float         * result = (float *) (hp.base + hp.off_result);
-            hp.srv->serve_batch(p.il, ids, (int) p.n_used, (int) n_tokens, input, p.n_in, result, p.n_out);
+            hp.srv->serve_batch(p.il, ids, (int) p.n_used, (int) n_tokens, input, p.n_in, result, p.n_out, wts);
             hp.n_cpu.fetch_add(n_ids);
             // GGML_MOE_CPU_BATCH_CHECK=1: the first tokens again through the per-token jobs, which must give the same rows
             static const bool check = moe_cpu::moe_cpu_server::env_int("GGML_MOE_CPU_BATCH_CHECK", 0) != 0;
@@ -2133,6 +2147,18 @@ struct llama_moe_cache::impl {
                 const int64_t nt = std::min<int64_t>(n_tokens, max_in_graph);
                 std::vector<float> ref(nt*p.n_used*p.n_out, 0.0f);
                 hp.srv->serve(p.il, ids, (int) p.n_used, (int) nt, input, p.n_in, ref.data(), p.n_out);
+                if (p.sum) {
+                    // the per-token rows, summed with the weights as the graph sums them
+                    std::vector<float> s(nt*p.n_out);
+                    std::vector<const float *> rows(p.n_used);
+                    for (int64_t t = 0; t < nt; ++t) {
+                        for (int64_t k = 0; k < p.n_used; ++k) {
+                            rows[k] = ref.data() + (t*p.n_used + k)*p.n_out;
+                        }
+                        moe_cpu::moe_wsum_rows(s.data() + t*p.n_out, rows.data(), wts + t*p.n_used, (int) p.n_used, p.n_out);
+                    }
+                    ref = std::move(s);
+                }
                 double d2 = 0.0, r2 = 0.0;
                 for (size_t i = 0; i < ref.size(); ++i) {
                     d2 += ((double) result[i] - ref[i])*((double) result[i] - ref[i]);
@@ -3434,6 +3460,37 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+}
+
+ggml_tensor * llama_moe_cache::build_experts_sum(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+        ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights) const {
+    // GGML_MOE_CPU_SUM=0: the pool returns every expert row and the device weights and sums them (A/B)
+    static const bool enabled = moe_cpu::moe_cpu_server::env_int("GGML_MOE_CPU_SUM", 1) != 0;
+    if (!enabled || !lookup.host_all || weights == nullptr || weights->type != GGML_TYPE_F32 ||
+            ggml_nelements(weights) != ggml_nelements(selected_experts)) {
+        return nullptr;
+    }
+    const int32_t il = lookup.il;
+    ggml_tensor * input = ggml_is_contiguous(cur) ? cur : ggml_cont(g.ctx0, cur);
+    ggml_tensor * sel   = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(g.ctx0, selected_experts);
+    // the weights take the place of the call's second argument (the same size as the ids)
+    ggml_tensor * w     = ggml_reshape_2d(g.ctx0, ggml_is_contiguous(weights) ? weights : ggml_cont(g.ctx0, weights), sel->ne[0], sel->ne[1]);
+    const int64_t n_out = pimpl->hp.srv->layers[il].down->ne[1];
+    const int64_t n_tok = sel->ne[1];
+    const auto * part = pimpl->hp.base != nullptr ? pimpl->get_batch_part(il, sel->ne[0], input->ne[0], n_out, true) : nullptr;
+    ggml_tensor * ticket = pimpl->build_host_call(g.ctx0, sel, w, input, part);
+    ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(il));
+    g.cb(ticket, "ffn_moe_host_call", il);
+    ggml_build_forward_expand(g.gf, ticket);
+    ggml_tensor * zero1 = ggml_fill(g.ctx0, ggml_new_tensor_1d(g.ctx0, GGML_TYPE_F32, 1), 0.0f);
+    ggml_backend_sched_set_tensor_backend(g.sched, zero1, pimpl->backend(il));
+    ggml_tensor * zeros = ggml_repeat(g.ctx0, zero1, ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_out, n_tok));
+    ggml_backend_sched_set_tensor_backend(g.sched, zeros, pimpl->backend(il));
+    // one row per token, every row from the host: the first selected expert of each token (>= 0) marks it
+    ggml_tensor * rows = ggml_cont(g.ctx0, ggml_view_2d(g.ctx0, sel, 1, n_tok, sel->nb[1], 0));
+    ggml_tensor * res  = pimpl->build_host_add(g.ctx0, zeros, ticket, rows, w, input);
+    ggml_backend_sched_set_tensor_backend(g.sched, res, pimpl->backend(il));
+    return res;
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,

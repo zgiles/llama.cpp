@@ -86,6 +86,12 @@ public:
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
+    // 2b. with lookup.host_all: the router-weighted sum of the experts, [n_embd, n_tokens], computed by the CPU pool, so that
+    //     only that sum crosses to the device (not the n_expert_used rows per token); weights [1, n_expert_used, n_tokens]
+    //     nullptr if the pool cannot (then build_experts)
+    ggml_tensor * build_experts_sum(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+            ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights) const;
+
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 

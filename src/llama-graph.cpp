@@ -2785,6 +2785,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
+    // the CPU pool computes every expert of the ubatch: it can return the weighted sum, so that only that crosses to the device
+    if (cache.host_all && moe_cache != nullptr && !down_exps_b && !post_exp_norm && !weight_before_ffn) {
+        if (ggml_tensor * moe_sum = moe_cache->build_experts_sum(*this, cache, cur, selected_experts, weights)) {
+            cb(moe_sum, "ffn_moe_out", il);
+            return moe_sum;
+        }
+    }
+
     ggml_tensor * experts = cache.slots == nullptr && !cache.host_all ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
