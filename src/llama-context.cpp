@@ -1163,6 +1163,11 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    // the tg graph built the CPU parts of one token: check the CPU pool's layers before the first ubatch
+    if (sched_created && !sched_child && moe_cache && !model.no_alloc() && !cparams.training) {
+        moe_cache->check_pool();
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`

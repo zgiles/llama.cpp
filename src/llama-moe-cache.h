@@ -34,6 +34,9 @@ struct llama_moe_cache_lookup {
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
+
+    // the CPU pool computes every selected expert of this ubatch (no slots): build_experts hands it the ubatch
+    bool host_all = false;
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -105,6 +108,10 @@ public:
     // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
     // LLAMA_MOE_CACHE_WARMUP=0 disables it
     void warmup();
+
+    // check every layer that the CPU pool serves against the graph now, on synthetic input (see impl::check_pool),
+    // instead of on its first decode call: the batched path takes only checked layers. After a graph of one token was built
+    void check_pool();
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
