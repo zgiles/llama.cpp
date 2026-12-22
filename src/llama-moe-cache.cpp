@@ -3450,7 +3450,11 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(il));
         g.cb(ticket, "ffn_moe_host_call", il);
         ggml_build_forward_expand(g.gf, ticket);
-        ggml_tensor * zeros = ggml_fill(g.ctx0, ggml_new_tensor_3d(g.ctx0, GGML_TYPE_F32, n_out, sel->ne[0], sel->ne[1]), 0.0f);
+        // zeros from one filled element: a full-size leaf would stay allocated for the whole graph (ggml-alloc allocates
+        // the leafs first), 36 x 252 MB at 4096 tokens on NemoChonk Flash, which took the VRAM that vision needs
+        ggml_tensor * zero1 = ggml_fill(g.ctx0, ggml_new_tensor_1d(g.ctx0, GGML_TYPE_F32, 1), 0.0f);
+        ggml_tensor * zeros = ggml_repeat(g.ctx0, zero1, ggml_new_tensor_3d(g.ctx0, GGML_TYPE_F32, n_out, sel->ne[0], sel->ne[1]));
+        ggml_backend_sched_set_tensor_backend(g.sched, zero1, pimpl->backend(il));
         ggml_backend_sched_set_tensor_backend(g.sched, zeros, pimpl->backend(il));
         ggml_tensor * experts = pimpl->build_host_add(g.ctx0, zeros, ticket, sel, sel, input);
         ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(il));
