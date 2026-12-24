@@ -272,6 +272,15 @@ struct llama_model_loader {
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 
+    // read host tensors with n_threads threads, and remove the ones that were read from 'tensors'
+    // the tensors that need anything but a plain read are left in 'tensors' (see the definition)
+    // Returns false if cancelled by progress_callback
+    bool load_host_tensors_parallel(
+            std::vector<ggml_tensor *> & tensors,
+            int n_threads,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data);
+
     // Returns false if cancelled by progress_callback
     bool load_all_data(
             struct ggml_context * ctx,
