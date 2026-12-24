@@ -673,6 +673,47 @@ void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whe
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 
+void llama_file::read_raw_at(void * ptr, size_t len, size_t offset) const {
+    GGML_ASSERT(!has_direct_io());
+
+    if (offset > pimpl->size || len > pimpl->size - offset) {
+        throw std::runtime_error("unexpectedly reached end of file");
+    }
+
+    // some systems reject reads of 2 GiB and more
+    constexpr size_t max_read_size = 1024*1024*1024;
+
+    char * dst = static_cast<char *>(ptr);
+    while (len > 0) {
+        const size_t to_read = std::min(len, max_read_size);
+#ifdef _WIN32
+        // this can move the file cursor, but every read passes its own offset and the other readers seek first
+        OVERLAPPED overlapped{};
+        overlapped.Offset     = (DWORD) (offset & 0xFFFFFFFF);
+        overlapped.OffsetHigh = (DWORD) ((uint64_t) offset >> 32);
+        DWORD n_read = 0;
+        if (!ReadFile(pimpl->fp_win32, dst, (DWORD) to_read, &n_read, &overlapped)) {
+            throw std::runtime_error(format("read error: %s", pimpl->GetErrorMessageWin32(GetLastError()).c_str()));
+        }
+#else
+        const ssize_t n_read = pread(file_id(), dst, to_read, (off_t) offset);
+        if (n_read == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error(format("read error: %s", strerror(errno)));
+        }
+#endif
+        if (n_read == 0) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+
+        dst    += n_read;
+        offset += (size_t) n_read;
+        len    -= (size_t) n_read;
+    }
+}
+
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }

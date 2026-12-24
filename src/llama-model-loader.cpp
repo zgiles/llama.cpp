@@ -8,11 +8,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <regex>
+#include <thread>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -1737,6 +1742,138 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+bool llama_model_loader::load_host_tensors_parallel(
+        std::vector<ggml_tensor *> & tensors,
+        int n_threads,
+        llama_progress_callback progress_callback,
+        void * progress_callback_user_data) {
+    GGML_ASSERT(!use_mmap && !check_tensors);
+
+    // Claim only the tensors that the serial loop would read straight into their final memory with buffered I/O.
+    // This includes pinned host buffers. Left to the serial loop:
+    //   - lazy tensors: they are mapped even without use_mmap, and reading them would fault in what should stay on disk
+    //   - non-host buffers: device memory is staged, and CPU buffers such as CPU_REPACK convert the data in set_tensor
+    //   - direct I/O files: they need aligned offsets and buffers
+    //   - files without a descriptor (e.g. fmemopen): there is nothing to pread from
+    const auto is_claimed = [&](const ggml_tensor * t) {
+        const auto * weight = get_weight(ggml_get_name(t));
+        if (weight == nullptr || lazy.has(t)) {
+            return false;
+        }
+        if (t->data == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+            return false;
+        }
+        const auto & file = files.at(weight->idx);
+        return !file->has_direct_io() && file->file_id() >= 0;
+    };
+
+    // large tensors are split, so that the threads finish together and stop soon after an error or a cancel
+    constexpr size_t max_job_size = 64*1024*1024;
+
+    struct read_job {
+        const ggml_tensor * tensor;
+        const llama_file  * file;
+        size_t file_offs;
+        size_t tensor_offs;
+        size_t size;
+    };
+    std::vector<read_job> jobs;
+
+    const auto it_claimed = std::stable_partition(tensors.begin(), tensors.end(), [&](const ggml_tensor * t) { return !is_claimed(t); });
+    const size_t n_claimed = tensors.end() - it_claimed;
+    size_t n_bytes_claimed = 0;
+    for (auto it = it_claimed; it != tensors.end(); ++it) {
+        const auto & weight = require_weight(ggml_get_name(*it));
+        const size_t n_size = ggml_nbytes(*it);
+        for (size_t offs = 0; offs < n_size; offs += max_job_size) {
+            jobs.push_back({ *it, files.at(weight.idx).get(), weight.offs + offs, offs, std::min(max_job_size, n_size - offs) });
+        }
+        n_bytes_claimed += n_size;
+    }
+    if (jobs.empty()) {
+        return true;
+    }
+    n_threads = (int) std::min<size_t>(n_threads, jobs.size());
+
+    const int64_t t_start_us = ggml_time_us();
+
+    std::atomic<size_t> next_job{0};
+    std::atomic<size_t> n_bytes_read{0};
+    std::atomic<bool>   stop{false};
+
+    std::mutex              mutex;
+    std::condition_variable cv;
+    int                     n_running = n_threads; // guarded by mutex
+    std::string             error;                 // guarded by mutex, only the first error is kept
+
+    const auto worker = [&]() {
+        while (!stop) {
+            const size_t i = next_job++;
+            if (i >= jobs.size()) {
+                break;
+            }
+            const auto & job = jobs[i];
+            try {
+                job.file->read_raw_at((uint8_t *) job.tensor->data + job.tensor_offs, job.size, job.file_offs);
+                n_bytes_read += job.size;
+            } catch (const std::exception & e) {
+                stop = true;
+                std::lock_guard<std::mutex> lock(mutex);
+                if (error.empty()) {
+                    error = format("failed to read tensor '%s': %s", ggml_get_name(job.tensor), e.what());
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        n_running--;
+        cv.notify_one();
+    };
+
+    {
+        // joins on every way out of this scope, also when a thread cannot be started or the callback throws
+        struct worker_threads {
+            std::atomic<bool> & stop;
+            std::vector<std::thread> threads;
+
+            ~worker_threads() {
+                stop = true;
+                for (auto & thread : threads) {
+                    thread.join();
+                }
+            }
+        } workers{ stop, {} };
+
+        workers.threads.reserve(n_threads);
+        for (int i = 0; i < n_threads; i++) {
+            workers.threads.emplace_back(worker);
+        }
+
+        // the callback runs on this thread only, like in the serial loop
+        for (bool done = false; !done; ) {
+            if (progress_callback) {
+                if (!progress_callback((float) (size_done + n_bytes_read) / size_data, progress_callback_user_data)) {
+                    return false;
+                }
+            }
+            std::unique_lock<std::mutex> lock(mutex);
+            done = cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return n_running == 0; });
+        }
+    }
+
+    if (!error.empty()) {
+        throw std::runtime_error(error);
+    }
+
+    const double t_s = (ggml_time_us() - t_start_us) / 1e6;
+    LLAMA_LOG_INFO("%s: read %zu host tensors (%.2f GiB) with %d threads in %.2f s (%.2f GiB/s)\n", __func__,
+        n_claimed, n_bytes_claimed / 1024.0 / 1024.0 / 1024.0, n_threads, t_s, n_bytes_claimed / 1024.0 / 1024.0 / 1024.0 / t_s);
+
+    size_done += n_bytes_claimed;
+    tensors.erase(it_claimed, tensors.end());
+
+    return true;
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1866,6 +2003,15 @@ bool llama_model_loader::load_all_data(
             }
             return staged_a && ggml_nbytes(a) > ggml_nbytes(b);
         });
+    }
+
+    // opt-in: LLAMA_LOAD_THREADS=N reads the plain host tensors with N threads first, the loop below loads the rest
+    if (!use_mmap && !check_tensors) {
+        const char * LLAMA_LOAD_THREADS = getenv("LLAMA_LOAD_THREADS");
+        const int n_threads = LLAMA_LOAD_THREADS ? std::min(atoi(LLAMA_LOAD_THREADS), 64) : 1;
+        if (n_threads > 1 && !load_host_tensors_parallel(tensors, n_threads, progress_callback, progress_callback_user_data)) {
+            return false;
+        }
     }
 
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load

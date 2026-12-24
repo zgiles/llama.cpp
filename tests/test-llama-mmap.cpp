@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -168,6 +170,44 @@ static void check_file(testing & t, const std::filesystem::path & path, bool use
     }
 }
 
+static void check_read_raw_at(testing & t, const std::filesystem::path & path) {
+    llama_file file(path.string().c_str(), "rb");
+
+    // several threads read interleaved pieces of one file
+    constexpr size_t n_threads  = 4;
+    constexpr size_t piece_size = 1024*1024 - 1;
+    std::vector<uint8_t> buffer(test_file_size);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < n_threads; ++i) {
+        threads.emplace_back([&, i] {
+            for (size_t offset = i*piece_size; offset < test_file_size; offset += n_threads*piece_size) {
+                file.read_raw_at(buffer.data() + offset, std::min(piece_size, test_file_size - offset), offset);
+            }
+        });
+    }
+    for (auto & thread : threads) {
+        thread.join();
+    }
+    t.assert_true("read expected bytes", matches(buffer.data(), 0, buffer.size()));
+
+    file.read_raw_at(buffer.data(), 0, test_file_size);
+
+    const std::vector<std::pair<size_t, size_t>> bad_ranges = {
+        { test_file_size - 1, 2 },
+        { test_file_size + 1, 0 },
+        { 1, SIZE_MAX },
+    };
+    for (const auto & range : bad_ranges) {
+        bool failed = false;
+        try {
+            file.read_raw_at(buffer.data(), range.second, range.first);
+        } catch (const std::runtime_error &) {
+            failed = true;
+        }
+        t.assert_true("read past the end fails", failed);
+    }
+}
+
 static void check_direct_io_fallback(testing & t, const std::filesystem::path & path) {
     llama_file file(path.string().c_str(), "rb", true);
     if (!file.has_direct_io()) {
@@ -225,6 +265,7 @@ int main() {
     t.test("write_test_file", [&] (testing &) { write_test_file(test_file.path); });
 
     t.test("llama_file.buffered", [&] (testing & t) { check_file(t, test_file.path, false); });
+    t.test("llama_file.read_raw_at", [&] (testing & t) { check_read_raw_at(t, test_file.path); });
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });

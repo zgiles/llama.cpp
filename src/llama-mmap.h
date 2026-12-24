@@ -32,6 +32,9 @@ struct llama_file {
     void read_raw(void * ptr, size_t len);
     void read_raw_unsafe(void * ptr, size_t len);
     void read_aligned_chunk(void * dest, size_t size);
+    // read at an absolute offset without using the file cursor, several threads can call this on one file
+    // not for direct I/O files, those need aligned reads (see read_aligned_chunk)
+    void read_raw_at(void * ptr, size_t len, size_t offset) const;
     uint32_t read_u32();
 
     void write_raw(const void * ptr, size_t len) const;
