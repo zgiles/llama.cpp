@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <map>
 #include <memory>
@@ -48,6 +49,11 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_INPUT,
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
+
+// GGML_MOE_CPU_MIRROR=3: allocates the routed experts of ctx in host buffers of type buft, with the pages of each expert's rows on the
+// NUMA node whose CPU pool threads compute them, and pins them there. The other tensors of ctx are left without memory.
+// empty if this is off or not possible: then no tensor has memory and the caller allocates them all
+std::vector<ggml_backend_buffer_ptr> llama_moe_cache_alloc_placed(const llama_model & model, ggml_context * ctx, ggml_backend_buffer_type_t buft);
 
 // keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts

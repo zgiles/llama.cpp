@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-moe-cache.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2122,20 +2123,28 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         } else {
-            ggml_backend_buffer_t buf;
+            ggml_backend_buffer_t buf = nullptr;
+            bool all_placed = false; // every tensor of the context is in the buffers of llama_moe_cache_alloc_placed
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
-                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                bufs = llama_moe_cache_alloc_placed(*this, ctx, buft);
+                all_placed = !bufs.empty();
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr && all_placed; t = ggml_get_next_tensor(ctx, t)) {
+                    all_placed = t->data != nullptr;
+                }
+                if (!all_placed) {
+                    buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer, for the tensors without memory
+                }
             }
-            if (buf == nullptr) {
+            if (buf == nullptr && !all_placed) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
             // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
-            if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
+            if (use_mlock && !ml.no_alloc && buf != nullptr && ggml_backend_buffer_is_host(buf)) {
                 std::vector<ggml_backend_buffer_t> lock_bufs;
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                     if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
@@ -2149,7 +2158,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
                 }
             }
-            bufs.emplace_back(buf);
+            if (buf != nullptr) {
+                bufs.emplace_back(buf);
+            }
         }
 
         std::vector<ggml_backend_buffer_t> buf_ptrs;

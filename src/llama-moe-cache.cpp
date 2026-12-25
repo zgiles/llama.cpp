@@ -1005,6 +1005,116 @@ struct moe_cache_pins {
 
 }
 
+std::vector<ggml_backend_buffer_ptr> llama_moe_cache_alloc_placed(const llama_model & model, ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    std::vector<ggml_backend_buffer_ptr> bufs;
+#if defined(__linux__)
+    using moe_cpu::moe_cpu_server;
+    if (moe_cpu_server::env_int("GGML_MOE_CPU_MIRROR", 0) != 3 || moe_cpu_server::threads_from_env() == 0) {
+        return bufs;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_dev_host_buffer_type(dev) != buft) {
+        return bufs;
+    }
+    auto * alloc_placed = (ggml_backend_host_buffer_alloc_placed_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_buffer_alloc_placed");
+    int n_nodes = 1;
+    const std::vector<int> cpu_node = moe_cpu_server::read_cpu_node(n_nodes);
+    if (alloc_placed == nullptr || n_nodes < 2) {
+        LLAMA_LOG_WARN("%s: GGML_MOE_CPU_MIRROR=3 needs >= 2 NUMA nodes and a device that can pin placed memory; the experts are not placed\n", __func__);
+        return bufs;
+    }
+
+    std::unordered_set<const ggml_tensor *> in_ctx;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        in_ctx.insert(t);
+    }
+    std::vector<std::pair<ggml_tensor *, bool>> tensors; // (tensor, is down)
+    std::vector<size_t> node_size(n_nodes, 0);
+    size_t size = 0;
+    for (const auto & layer : model.layers) {
+        const std::pair<ggml_tensor *, bool> experts[] = { { layer.ffn_gate_exps, false }, { layer.ffn_up_exps, false }, { layer.ffn_down_exps, true } };
+        for (const auto & [t, down] : experts) {
+            if (t == nullptr || t->data != nullptr || t->view_src != nullptr || in_ctx.erase(t) == 0) {
+                continue;
+            }
+            tensors.emplace_back(t, down);
+            size += ggml_nbytes(t);
+            for (int nd = 0; nd < n_nodes; ++nd) {
+                int r0, r1;
+                moe_cpu_server::shard_rows(t, down, nd, n_nodes, r0, r1);
+                node_size[nd] += (size_t) (r1 - r0)*t->nb[1]*t->ne[2];
+            }
+        }
+    }
+    if (tensors.empty()) {
+        return bufs;
+    }
+    // the pages are bound to their node, which must have room: the kernel would kill processes, not use the other node
+    for (int nd = 0; nd < n_nodes; ++nd) {
+        const size_t avail = moe_cpu_server::node_available(nd);
+        if (avail/100*95 < node_size[nd]) {
+            LLAMA_LOG_WARN("%s: NUMA node %d has %.1f GiB available and its share of the experts is %.1f GiB; the experts are not placed\n",
+                __func__, nd, avail/1024.0/1024.0/1024.0, node_size[nd]/1024.0/1024.0/1024.0);
+            return bufs;
+        }
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+    struct touch_arg {
+        const ggml_tensor * t;
+        bool down;
+        const std::vector<int> & cpu_node;
+        int n_nodes;
+        std::atomic<bool> & policy_ok;
+    };
+    // several tensors at once: pinning is one thread per buffer
+    constexpr int n_workers = 4;
+    std::vector<ggml_backend_buffer_ptr> res(tensors.size());
+    std::atomic<size_t> next { 0 };
+    std::atomic<bool> failed { false }, policy_ok { true };
+    std::vector<std::thread> workers;
+    for (int i = 0; i < n_workers; ++i) {
+        workers.emplace_back([&] {
+            for (size_t k = next++; k < tensors.size() && !failed; k = next++) {
+                touch_arg arg { tensors[k].first, tensors[k].second, cpu_node, n_nodes, policy_ok };
+                res[k].reset(alloc_placed(ggml_backend_buft_get_alloc_size(buft, arg.t), [](void * base, size_t sz, void * user_data) {
+                    const auto & a = *(const touch_arg *) user_data;
+                    if (!moe_cpu_server::touch_rows(base, sz, a.t, a.down, a.cpu_node, a.n_nodes, 4)) {
+                        a.policy_ok = false;
+                    }
+                }, &arg));
+                if (!res[k]) {
+                    failed = true;
+                }
+            }
+        });
+    }
+    for (auto & w : workers) {
+        w.join();
+    }
+    if (failed) {
+        LLAMA_LOG_WARN("%s: could not pin the placed experts, allocating them as usual\n", __func__);
+        return bufs; // res frees what was allocated
+    }
+    if (!policy_ok) {
+        LLAMA_LOG_WARN("%s: set_mempolicy failed, the experts may be on the wrong NUMA nodes\n", __func__);
+    }
+    for (size_t k = 0; k < tensors.size(); ++k) {
+        if (ggml_backend_tensor_alloc(res[k].get(), tensors[k].first, ggml_backend_buffer_get_base(res[k].get())) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error(format("%s: failed to initialize tensor %s", __func__, tensors[k].first->name));
+        }
+    }
+    LLAMA_LOG_INFO("%s: %zu expert tensors (%.1f GiB) placed by rows on %d NUMA nodes and pinned in %.1f s\n", __func__,
+        tensors.size(), size/1024.0/1024.0/1024.0, n_nodes, (ggml_time_us() - t_start_us)/1e6);
+    bufs = std::move(res);
+#else
+    GGML_UNUSED(model);
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(buft);
+#endif
+    return bufs;
+}
+
 struct llama_moe_cache::impl {
     // the group that a device caches in its compute buffer
     struct borrowed {

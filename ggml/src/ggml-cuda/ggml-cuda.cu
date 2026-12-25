@@ -98,6 +98,11 @@
 #include <nvml.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
 #define GGML_LOG_WARN_ONCE(str) \
@@ -1939,6 +1944,57 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
 
     return buffer;
 }
+
+#if defined(__linux__) && !defined(GGML_USE_MUSA)
+static void ggml_backend_cuda_host_buffer_placed_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_cuda_internal_async_host_free(buffer->context, buffer->size);
+    CUDA_CHECK(cudaHostUnregister(buffer->context));
+    munmap(buffer->context, buffer->size);
+}
+
+// cudaMallocHost places all pages itself, by the memory policy of the calling thread, and pinned pages cannot be moved later.
+// Here the caller faults the pages in first, then they are pinned where they are.
+static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_alloc_placed(size_t size, ggml_backend_host_touch_t touch, void * user_data) {
+    if (ggml_cuda_pinned_memory_disabled() || size == 0) {
+        return nullptr;
+    }
+
+    const size_t page = sysconf(_SC_PAGESIZE);
+    size = (size + page - 1)/page*page;
+
+    void * ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (ptr == MAP_FAILED) {
+        return nullptr;
+    }
+    touch(ptr, size, user_data);
+
+    cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        // clear the error
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: failed to pin %.2f MiB of host memory: %s\n", __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        munmap(ptr, size);
+        return nullptr;
+    }
+
+    // unlike memory from cudaMallocHost, registered memory can have another address on the device; the kernels use the host address
+    void * dev_ptr = nullptr;
+    err = cudaHostGetDevicePointer(&dev_ptr, ptr, 0);
+    if (err != cudaSuccess || dev_ptr != ptr) {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: the device cannot use registered host memory at its host address\n", __func__);
+        CUDA_CHECK(cudaHostUnregister(ptr));
+        munmap(ptr, size);
+        return nullptr;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
+    buffer->buft = ggml_backend_cuda_host_buffer_type();
+    buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_placed_free_buffer;
+
+    return buffer;
+}
+#endif // defined(__linux__) && !defined(GGML_USE_MUSA)
 
 static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
@@ -4309,6 +4365,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
+#if defined(__linux__) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_host_buffer_alloc_placed") == 0) {
+        return (void *)ggml_backend_cuda_host_buffer_alloc_placed;
+    }
+#endif
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
