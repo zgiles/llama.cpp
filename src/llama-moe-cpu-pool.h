@@ -1519,6 +1519,8 @@ inline std::vector<int> moe_parse_cpu_list(const char * s) {
 //   GGML_MOE_CPU_THREADS=N   pool threads (0 or unset: off, the ggml CPU graph computes the share)
 //   GGML_MOE_CPU_CPUS=list   pin thread i to the i-th CPU of the list, e.g. 4-47
 //   GGML_MOE_CPU_MIRROR=1    copy the host experts to every NUMA node (2x their size per extra node)
+//   GGML_MOE_CPU_MIRROR=2    a second copy of the host experts, split by rows over the NUMA nodes
+//   GGML_MOE_CPU_MIRROR=3    the same split without a copy: the experts are loaded to pages on those nodes
 //   GGML_MOE_CPU_SPIN_US=N   idle spin before a thread sleeps (default 3000)
 //   GGML_MOE_CPU_MODE=0      blocked items instead of balanced rows
 //   GGML_MOE_CPU_F32=1       F32 reference (dequantized weights, no activation quantization)
@@ -1657,12 +1659,14 @@ struct moe_cpu_server {
         }
         pool = std::make_unique<moe_cpu_pool>(n_threads, spin_ns, cpus);
         pool->cpu_node = cpu_node;
-        if (mirror_mode == 2) {
+        if (mirror_mode == 2 || mirror_mode == 3) {
             if (n_nodes < 2 || mode != 2 || f32 || !pool->init_nodes(cpus, n_nodes)) {
-                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2 needs >= 2 NUMA nodes, GGML_MOE_CPU_CPUS with threads on every node, "
+                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2/3 needs >= 2 NUMA nodes, GGML_MOE_CPU_CPUS with threads on every node, "
                     "mode 2 and no F32 reference; the experts stay where they are\n", __func__);
-            } else {
+            } else if (mirror_mode == 2) {
                 build_shard();
+            } else {
+                use_placed();
             }
         }
     }
@@ -2119,26 +2123,34 @@ struct moe_cpu_server {
 #endif
     }
 
-    // GGML_MOE_CPU_MIRROR=2: ONE copy of the experts, split by rows over the NUMA nodes. Node s holds rows
-    // [moe_shard_lo(n_ff, s), moe_shard_lo(n_ff, s+1)) of every gate/up expert and the matching whole 16-row
-    // lines of every down expert, the rows its threads compute in run(). Same node-local reads as the
-    // mirror, at 1x the expert size instead of n_nodes x (DeepSeek-V4-Pro: 766 GiB of experts, 1.5 TB RAM).
-    void build_shard() {
-#if defined(__linux__)
-        std::vector<std::pair<const ggml_tensor *, bool>> tensors; // (tensor, is down)
+    // rows [r0, r1) of the experts t that node nd computes in shard mode: whole 16-row lines of a down projection
+    static void shard_rows(const ggml_tensor * t, bool down, int nd, int n_nodes, int & r0, int & r1) {
+        const int R = (int) t->ne[1];
+        if (down) {
+            const int nl = (R + 15) / 16;
+            r0 = std::min(R, moe_shard_lo(nl, nd, n_nodes) * 16);
+            r1 = std::min(R, moe_shard_lo(nl, nd + 1, n_nodes) * 16);
+        } else {
+            r0 = moe_shard_lo(R, nd, n_nodes);
+            r1 = moe_shard_lo(R, nd + 1, n_nodes);
+        }
+    }
+
+    // the expert tensors of all layers, each once, as (tensor, is down); false if shard mode cannot compute some layer
+    bool shard_tensors(std::vector<std::pair<const ggml_tensor *, bool>> & tensors) const {
         for (const layer & l : layers) {
             if (l.down == nullptr) {
                 continue;
             }
             const ggml_type vt_down = ggml_get_type_traits_cpu(l.down->type)->vec_dot_type;
             if (ggml_row_size(vt_down, l.down->ne[0]) > moe_cpu_job::max_hq_row) {
-                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2: an expert FFN of %lld rows is too wide for mode 2; the experts stay where they are\n",
+                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2/3: an expert FFN of %lld rows is too wide for mode 2; the experts stay where they are\n",
                     __func__, (long long) l.down->ne[0]);
-                return;
+                return false;
             }
             if (l.gate == l.up && !l.relu_sqr) {
-                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2 does not support fused gate_up experts; the experts stay where they are\n", __func__);
-                return;
+                fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=2/3 does not support fused gate_up experts; the experts stay where they are\n", __func__);
+                return false;
             }
             for (const ggml_tensor * t : { l.gate, l.up }) {
                 if (std::find(tensors.begin(), tensors.end(), std::make_pair(t, false)) == tensors.end()) {
@@ -2149,18 +2161,122 @@ struct moe_cpu_server {
                 tensors.emplace_back(l.down, true);
             }
         }
-        // rows of node nd's share of tensor t
-        auto rows_of = [&](const ggml_tensor * t, bool down, int nd, int & r0, int & r1) {
-            const int R = (int) t->ne[1];
-            if (down) {
-                const int nl = (R + 15) / 16;
-                r0 = std::min(R, moe_shard_lo(nl, nd, n_nodes) * 16);
-                r1 = std::min(R, moe_shard_lo(nl, nd + 1, n_nodes) * 16);
-            } else {
-                r0 = moe_shard_lo(R, nd, n_nodes);
-                r1 = moe_shard_lo(R, nd + 1, n_nodes);
+        return true;
+    }
+
+#if defined(__linux__)
+    // GGML_MOE_CPU_MIRROR=3, before the experts are read: fault in the pages of the new mapping of t at base, each on the node that
+    // computes most of its rows. The policy is the thread's, so the mapping is not cut into two areas per expert. Bound, not
+    // preferred: when the page cache fills a node, preferred memory goes to the other node instead of evicting the cache.
+    // MEASURED (bench-place, DeepSeek V4 Pro's experts, 44 threads, 6 per job): interleaved 2010 us, by rows 1443 us; with 2 MiB
+    // pages 1519 us, since 10% of the bytes are then in pages that straddle two shares.
+    // false if the policy could not be set (the pages are then wherever the kernel put them)
+    static bool touch_rows(void * base, size_t size, const ggml_tensor * t, bool down, const std::vector<int> & cpu_node, int n_nodes, int per_node) {
+        const size_t page = sysconf(_SC_PAGESIZE);
+        madvise(base, size, MADV_NOHUGEPAGE);
+        std::atomic<bool> ok { true };
+        std::vector<std::thread> workers;
+        for (int nd = 0; nd < n_nodes; ++nd) {
+            for (int i = 0; i < per_node; ++i) {
+                workers.emplace_back([&, nd, i] {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    for (int c = 0; c < (int) cpu_node.size() && c < CPU_SETSIZE; ++c) {
+                        if (cpu_node[c] == nd) {
+                            CPU_SET(c, &set);
+                        }
+                    }
+                    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+                    unsigned long mask = 1ul << nd;
+                    if (syscall(SYS_set_mempolicy, 2 /* MPOL_BIND */, &mask, (unsigned long) moe_cpu_job::max_nodes + 1) != 0) {
+                        ok = false;
+                    }
+                    int r0, r1;
+                    shard_rows(t, down, nd, n_nodes, r0, r1);
+                    // the pages whose middle byte is in [a, b)
+                    const auto first_page = [&](size_t a) { return (a + page/2 - 1)/page; };
+                    const int64_t ne = t->ne[2];
+                    for (int64_t e = ne*i/per_node; e < ne*(i + 1)/per_node; ++e) {
+                        const size_t p0 = first_page(e*t->nb[2] + (size_t) r0*t->nb[1]);
+                        const size_t p1 = first_page(e*t->nb[2] + (size_t) r1*t->nb[1]);
+                        for (size_t p = p0; p < p1 && p*page < size; ++p) {
+                            ((volatile char *) base)[p*page] = 0;
+                        }
+                    }
+                });
             }
-        };
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+        return ok;
+    }
+
+    // memory of node nd that is free or holds page cache, in bytes; 0 if unknown
+    static size_t node_available(int nd) {
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", nd);
+        FILE * f = fopen(path, "r");
+        if (!f) {
+            return 0;
+        }
+        size_t res = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char key[64];
+            unsigned long long kb = 0;
+            if (sscanf(line, "Node %*d %63s %llu", key, &kb) == 2 &&
+                    (!strcmp(key, "MemFree:") || !strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):"))) {
+                res += kb*1024;
+            }
+        }
+        fclose(f);
+        return res;
+    }
+#endif
+
+    // GGML_MOE_CPU_MIRROR=3: compute the experts by rows as with 2, but from the original tensors: no copy, no extra memory.
+    // llama_moe_cache_alloc_placed put their pages on the nodes that compute them. If it could not, this is still correct.
+    void use_placed() {
+#if defined(__linux__)
+        std::vector<std::pair<const ggml_tensor *, bool>> tensors;
+        if (!shard_tensors(tensors)) {
+            return;
+        }
+        size_t n_pages = 0, n_local = 0;
+        for (const auto & [t, down] : tensors) {
+            shard[t].assign(n_nodes, { (uint8_t *) t->data, t->nb[2] });
+            // ask the kernel where a sample of the pages is
+            for (int s = 0; s < 32*n_nodes; ++s) {
+                const int nd = s % n_nodes;
+                int r0, r1;
+                shard_rows(t, down, nd, n_nodes, r0, r1);
+                const size_t e = (size_t) t->ne[2]*s/(32*n_nodes);
+                const size_t r = r0 + (size_t) (r1 - r0)*(s*37 % 101)/101;
+                void * p = (void *) (((uintptr_t) t->data + e*t->nb[2] + r*t->nb[1]) & ~(uintptr_t) (sysconf(_SC_PAGESIZE) - 1));
+                int status = -1;
+                if (syscall(SYS_move_pages, 0, 1ul, &p, nullptr, &status, 0) == 0 && status >= 0) {
+                    n_pages++;
+                    n_local += status == nd;
+                }
+            }
+        }
+        const double local = n_pages ? 100.0*n_local/n_pages : 0.0;
+        fprintf(stderr, "%s: GGML_MOE_CPU_MIRROR=3: %zu expert tensors computed by rows in place, %.1f%% of %zu sampled pages are on the node that computes them%s\n",
+            __func__, tensors.size(), local, n_pages, local < 95.0 ? " (the experts were not placed, expect the speed of interleaved memory)" : "");
+#endif
+    }
+
+    // GGML_MOE_CPU_MIRROR=2: ONE copy of the experts, split by rows over the NUMA nodes. Node s holds rows
+    // [moe_shard_lo(n_ff, s), moe_shard_lo(n_ff, s+1)) of every gate/up expert and the matching whole 16-row
+    // lines of every down expert, the rows its threads compute in run(). Same node-local reads as the
+    // mirror, at 1x the expert size instead of n_nodes x (DeepSeek-V4-Pro: 766 GiB of experts, 1.5 TB RAM).
+    void build_shard() {
+#if defined(__linux__)
+        std::vector<std::pair<const ggml_tensor *, bool>> tensors; // (tensor, is down)
+        if (!shard_tensors(tensors)) {
+            return;
+        }
         const uint64_t t0 = moe_now_ns();
         size_t total = 0;
         const size_t huge = 2u << 20;
@@ -2169,7 +2285,7 @@ struct moe_cpu_server {
             parts.resize(n_nodes);
             for (int nd = 0; nd < n_nodes; ++nd) {
                 int r0, r1;
-                rows_of(t, down, nd, r0, r1);
+                shard_rows(t, down, nd, n_nodes, r0, r1);
                 const size_t stride = (size_t) (r1 - r0) * t->nb[1];
                 const size_t sz = std::max(huge, (stride * t->ne[2] + huge - 1) / huge * huge);
                 void * p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2204,7 +2320,7 @@ struct moe_cpu_server {
                     }
                     for (const auto & [t, down] : tensors) {
                         int r0, r1;
-                        rows_of(t, down, nd, r0, r1);
+                        shard_rows(t, down, nd, n_nodes, r0, r1);
                         const auto & part = shard[t][nd];
                         const int64_t ne = t->ne[2];
                         const int64_t e0 = ne * i / per_node, e1 = ne * (i + 1) / per_node;
