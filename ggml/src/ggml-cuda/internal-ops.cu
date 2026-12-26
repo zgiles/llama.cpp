@@ -340,7 +340,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, int32_t * lists) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -517,7 +517,12 @@ static __global__ void cache_assign(
         dst[2*n_ids + i] = copied || host ? -1 : s;
         dst[3*n_ids + i] = copied ? s : -1;
         if (carry != nullptr) {
-            dst[4*n_ids + i] = host ? e : -1;
+            // the host also computes the experts of deferred copies
+            dst[4*n_ids + i] = host || (copied && lists != nullptr) ? e : -1;
+        }
+        if (lists != nullptr) {
+            lists[i]         = s;
+            lists[n_ids + i] = dst[n_ids + i];
         }
     }
 
@@ -562,6 +567,8 @@ static __global__ void cache_book(const cache_state st, const int il) {
 // with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the share of the misses with the lowest CRF is left to the host.
 // such an expert is not cached: its slot is one of the n_zero slots after the cached ones, which no other expert of its tokens has (a miss
 // that gets none is copied), it is -1 in the two planes after it, and the last plane has the expert, -1 for the others
+// optional arg after carry, for deferred copies: lists I32 [2*n_used*n_tokens], gets the first two planes. The copied experts are then also in
+// the last plane: the host computes them this time, and their slots are valid from the next graph on
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
@@ -586,6 +593,11 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
         }
     }
 
+    const ggml_tensor * lists = op->src[8];
+    if (lists != nullptr && (carry == nullptr || lists->type != GGML_TYPE_I32 || !ggml_is_contiguous(lists) || ggml_nelements(lists) != 2*n_ids)) {
+        return false;
+    }
+
     return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
         op->ne[0] == n_ids && op->ne[1] == (carry != nullptr ? 5 : 4) && n_ids > 0 &&
         std::min<int64_t>(n_ids, st.n_expert) <= std::min(st.n_slots, st.n_log) &&
@@ -603,7 +615,8 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4],
+        dst->src[8] != nullptr ? (int32_t *) dst->src[8]->data : nullptr);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -657,6 +670,8 @@ static __global__ void cache_fill(
 // ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
 // args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
 //       rows  any type, the rows are the slices of dimension dim
+//       lists I32 [2*n], optional: a copy of the first two rows of fills in memory that no other node writes. The copy is then deferred: it reads
+//             lists, no node of the graph may read the copied rows, and the nodes after it do not wait for it
 // params: address of the host memory (int64), dim
 // the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
@@ -682,6 +697,11 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
 
     if (fills == nullptr || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 ||
             rows == nullptr || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
+        return false;
+    }
+
+    const ggml_tensor * lists = op->src[2];
+    if (lists != nullptr && (lists->type != GGML_TYPE_I32 || !ggml_is_contiguous(lists) || ggml_nelements(lists) != 2*fills->ne[0])) {
         return false;
     }
 
@@ -720,6 +740,19 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     as.fills.clear();
 }
 
+static void cache_join_deferred(ggml_backend_cuda_context & ctx) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    for (int i = 0; i < CUDA_CACHE_FILL_STREAMS; ++i) {
+        for (const auto & d : as.deferred) {
+            if (d.stream == i) {
+                cache_stream_wait(as, ctx.stream(), as.streams[i]);
+                break;
+            }
+        }
+    }
+    as.deferred.clear();
+}
+
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -737,14 +770,42 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
         }
     }
 
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+    // a deferred copy stays open over the next layers. Copies to the same tensor go to the same stream, one after the other: a later one may
+    // take the slot of an open one
+    const ggml_tensor * lists = dst->src[2];
+    int i_stream = as.fills.size() % CUDA_CACHE_FILL_STREAMS;
+    if (lists != nullptr) {
+        i_stream = as.n_deferred % CUDA_CACHE_FILL_STREAMS;
+        bool found = false;
+        for (const auto & d : as.deferred) {
+            if (cache_overlap(d.rows, rows)) {
+                i_stream = d.stream;
+                found    = true;
+                break;
+            }
+        }
+        as.n_deferred += !found;
+    } else {
+        for (const auto & d : as.deferred) {
+            if (cache_overlap(d.rows, rows)) {
+                cache_join_deferred(ctx);
+                break;
+            }
+        }
+    }
+
+    cudaStream_t side = cache_side_stream(as, i_stream);
     cache_stream_wait(as, side, ctx.stream());
-    as.fills.push_back(dst);
+    if (lists != nullptr) {
+        as.deferred.push_back({ rows, i_stream });
+    } else {
+        as.fills.push_back(dst);
+    }
 
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
-        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+        (const int32_t *) (lists != nullptr ? lists->data : dst->data), host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -1393,6 +1454,9 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     }
     if (join && !as.fills.empty()) {
         cache_join_fills(ctx);
+    }
+    if (node == nullptr && !as.deferred.empty()) {
+        cache_join_deferred(ctx);
     }
 
     // a node that takes the result of an open host call waits for its function
