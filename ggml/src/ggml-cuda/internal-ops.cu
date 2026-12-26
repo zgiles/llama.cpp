@@ -63,26 +63,37 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 // the host. An expert costs the same bytes to copy whatever its tokens, so these give the device the most work per byte.
 // How many: n in [0, n_top] that minimizes max(n*cost, the pairs left to the host), cost = what copying one expert takes in
 // host pairs (bytes per weight x host MAC rate / bus bandwidth, the same for any expert size); cost 0: always n_top
+// With the map of the expert cache, the experts in it cost nothing: their copy stays in the memory of the device. The device then takes
+// n experts from the host and the n_top - n cached ones with the most tokens
 // args:   ids I32 [n_used, n_tokens], in [0, n_expert) or -1
-// params: n_expert, n_top, cost in 1/16 pairs
-// dst:    I32, contiguous, at least 2*n_top + 2*n_ids elements, with ne[0] = n_top:
-//         [0, n_top) slot k (= k), [n_top, 2*n_top) the expert to copy to slot k or -1 (the fills of ggml_internal_cache_fill),
+//         map I32 [n_expert, n_layer], optional: the slot of each expert in the expert cache, -1 if not cached
+// params: n_expert, n_top, cost in 1/16 pairs, layer in map, to check: 2 chooses the experts as without map, only their source differs, 3 also takes the wrong slot
+// dst:    I32, contiguous, at least 3*n_top + 2*n_ids elements, with ne[0] = n_top:
+//         [0, n_top) slot k (= k), then for each slot the expert to copy to it from the host or -1, then the slot of the expert cache
+//         to copy to it or -1 (the fills of ggml_internal_cache_fill),
 //         then [n_ids] the slot of each selected expert if the device computes it, else -1,
 //         then [n_ids] the expert if the host computes it, else -1
 #define CUDA_MOE_SPLIT_MAX_EXPERT 2048
 #define CUDA_MOE_SPLIT_BLOCK_SIZE 1024
 
-static __global__ void moe_split(const int32_t * ids_ptr, int32_t * dst_ptr, const int n_ids, const int n_expert, const int n_top, const int cost16) {
+static __global__ void moe_split(const int32_t * ids_ptr, const int32_t * map_ptr, int32_t * dst_ptr, const int n_ids, const int n_expert, const int n_top,
+        const int cost16, const int check) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    const int32_t * GGML_CUDA_RESTRICT map = map_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
     __shared__ int cnt [CUDA_MOE_SPLIT_MAX_EXPERT];
     __shared__ int slot[CUDA_MOE_SPLIT_MAX_EXPERT];
-    __shared__ int by_rank[CUDA_MOE_SPLIT_MAX_EXPERT];
-    __shared__ int n_dev;
+    __shared__ int by_rank[2][CUDA_MOE_SPLIT_MAX_EXPERT]; // tokens of the experts to copy from the host, then of the cached ones
+    __shared__ int n_dev[2];
+
+    const bool two = map != nullptr && check < 2 && cost16 > 0;
+    auto cls = [&](const int e) { return two && map[e] >= 0 ? 1 : 0; };
 
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         cnt[e] = 0;
+        by_rank[0][e] = 0;
+        by_rank[1][e] = 0;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
@@ -95,48 +106,63 @@ static __global__ void moe_split(const int32_t * ids_ptr, int32_t * dst_ptr, con
     // the rank of each expert by its tokens: deterministic, no sort
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         const int c = cnt[e];
+        const int k = cls(e);
         int rank = 0;
         for (int f = 0; f < n_expert; ++f) {
             const int cf = cnt[f];
-            rank += cf > c || (cf == c && f < e);
+            rank += (cf > c || (cf == c && f < e)) && (!two || cls(f) == k);
         }
-        slot[e]       = rank;
-        by_rank[rank] = c;
+        slot[e]          = rank;
+        by_rank[k][rank] = c;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         int64_t total = 0;
         for (int r = 0; r < n_expert; ++r) {
-            total += by_rank[r];
+            total += by_rank[0][r] + by_rank[1][r];
+        }
+        // the cached experts fill the slots that the copies leave: with each copy, the last of them goes
+        int     n_cached = 0;
+        int64_t top      = 0;
+        while (n_cached < n_top && n_cached < n_expert && by_rank[1][n_cached] > 0) {
+            top += by_rank[1][n_cached++];
         }
         int     best   = cost16 == 0 ? n_top : 0;
-        int64_t best_t = cost16 == 0 ? 0 : 16*total;
-        int64_t top    = 0;
+        int     best_c = n_cached;
+        int64_t best_t = cost16 == 0 ? 0 : 16*(total - top);
         for (int n = 1; n <= n_top && n <= n_expert && cost16 > 0; ++n) {
-            top += by_rank[n - 1];
+            top += by_rank[0][n - 1];
+            if (n + n_cached > n_top) {
+                top -= by_rank[1][--n_cached];
+            }
             const int64_t t = max((int64_t) n*cost16, 16*(total - top));
             if (t < best_t) {
                 best_t = t;
                 best   = n;
+                best_c = n_cached;
             }
         }
-        n_dev = best;
+        n_dev[0] = best;
+        n_dev[1] = best_c;
     }
     __syncthreads();
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-        slot[e] = cnt[e] > 0 && slot[e] < n_dev ? slot[e] : -1;
+        const int k = cls(e);
+        slot[e] = cnt[e] > 0 && slot[e] < n_dev[k] ? slot[e] + (k == 1 ? n_dev[0] : 0) : -1;
     }
     for (int k = threadIdx.x; k < n_top; k += blockDim.x) {
-        dst[k]         = k;
-        dst[n_top + k] = -1;
+        dst[k]           = k;
+        dst[n_top + k]   = -1;
+        dst[2*n_top + k] = -1;
     }
     __syncthreads();
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         if (slot[e] >= 0) {
-            dst[n_top + slot[e]] = e;
+            const int s = map != nullptr && map[e] >= 0 ? map[e] + (check == 3 ? 1 : 0) : -1;
+            dst[(s >= 0 ? 2 : 1)*n_top + slot[e]] = s >= 0 ? s : e;
         }
     }
-    int32_t * dev  = dst + 2*n_top;
+    int32_t * dev  = dst + 3*n_top;
     int32_t * host = dev + n_ids;
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int e = ids[i];
@@ -150,17 +176,25 @@ static bool ggml_cuda_internal_moe_split_supported(const ggml_tensor * op) {
     const ggml_tensor * ids = op->src[0];
     const int32_t n_expert = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
     const int32_t n_top    = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    const ggml_tensor * map = op->src[1];
+    const int32_t il = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+    if (map != nullptr && (map->type != GGML_TYPE_I32 || !ggml_is_contiguous(map) || map->ne[0] != n_expert || il < 0 || il >= map->ne[1])) {
+        return false;
+    }
     return ids != nullptr && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) && op->ne[0] == n_top &&
         n_expert > 0 && n_expert <= CUDA_MOE_SPLIT_MAX_EXPERT && n_top > 0 &&
-        ggml_nelements(op) >= 2*(int64_t) n_top + 2*ggml_nelements(ids);
+        ggml_nelements(op) >= 3*(int64_t) n_top + 2*ggml_nelements(ids);
 }
 
 static void ggml_cuda_internal_moe_split(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids = dst->src[0];
-    moe_split<<<1, CUDA_MOE_SPLIT_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) ids->data, (int32_t *) dst->data,
-        (int) ggml_nelements(ids), dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
-        dst->op_params[GGML_INTERNAL_OP_PARAMS + 2]);
+    const ggml_tensor * map = dst->src[1];
+    const int n_expert = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    moe_split<<<1, CUDA_MOE_SPLIT_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) ids->data,
+        map != nullptr ? (const int32_t *) map->data + (int64_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3]*n_expert : nullptr, (int32_t *) dst->data,
+        (int) ggml_nelements(ids), n_expert, dst->op_params[GGML_INTERNAL_OP_PARAMS + 1],
+        dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
 }
 
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
@@ -181,6 +215,7 @@ static void ggml_cuda_internal_moe_split(ggml_backend_cuda_context & ctx, ggml_t
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #define CUDA_CACHE_FILL_BLOCKS 2
+#define CUDA_CACHE_BANK_BLOCKS 256 // of the copies within the memory of the device
 #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
 #define CUDA_CACHE_MAX_SMEM (32*1024)
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
@@ -622,7 +657,7 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
 static __global__ void cache_fill(
-        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
+        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size, const int k_src) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
     const char    * GGML_CUDA_RESTRICT host  = host_ptr;
     char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
@@ -634,7 +669,7 @@ static __global__ void cache_fill(
     const int64_t di = (int64_t) gridDim.x*blockDim.x;
 
     for (int k = 0; k < n; ++k) {
-        const int32_t src_row = fills[n + k];
+        const int32_t src_row = fills[k_src*n + k];
         if (src_row < 0) {
             continue;
         }
@@ -673,7 +708,8 @@ static __global__ void cache_fill(
 //       rows  any type, the rows are the slices of dimension dim
 //       lists I32 [2*n], optional: a copy of the first two rows of fills in memory that no other node writes. The copy is then deferred: it reads
 //             lists, no node of the graph may read the copied rows, and the nodes after it do not wait for it
-// params: address of the host memory (int64), dim
+//             or, with the third param, a tensor with rows of the same size: the third row of fills has its row to copy to each row, -1 for none
+// params: address of the host memory (int64), dim, 1 if the third arg is a second source
 // the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     int64_t addr;
@@ -701,7 +737,11 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
         return false;
     }
 
-    const ggml_tensor * lists = op->src[2];
+    const bool          bank  = op->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0;
+    const ggml_tensor * lists = bank ? nullptr : op->src[2];
+    if (bank && (op->src[2] == nullptr || fills->ne[1] < 3 || !ggml_is_contiguous(op->src[2]) || op->src[2]->nb[dim] != rows->nb[dim])) {
+        return false;
+    }
     if (lists != nullptr && (lists->type != GGML_TYPE_I32 || !ggml_is_contiguous(lists) || ggml_nelements(lists) != 2*fills->ne[0])) {
         return false;
     }
@@ -773,7 +813,8 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
 
     // a deferred copy stays open over the next layers. Copies to the same tensor go to the same stream, one after the other: a later one may
     // take the slot of an open one
-    const ggml_tensor * lists = dst->src[2];
+    const bool          bank  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0;
+    const ggml_tensor * lists = bank ? nullptr : dst->src[2];
     int i_stream = as.fills.size() % CUDA_CACHE_FILL_STREAMS;
     if (lists != nullptr) {
         i_stream = as.n_deferred % CUDA_CACHE_FILL_STREAMS;
@@ -803,10 +844,17 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
         as.fills.push_back(dst);
     }
 
+    // the rows from the device's own memory first: many blocks, they do not wait for a bus
+    if (bank) {
+        const ggml_cuda_kernel_launch_params bank_params(dim3(CUDA_CACHE_BANK_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+        ggml_cuda_kernel_launch(cache_fill, bank_params,
+            (const int32_t *) dst->data, (const char *) dst->src[2]->data, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim], 2);
+    }
+
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
-        (const int32_t *) (lists != nullptr ? lists->data : dst->data), host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+        (const int32_t *) (lists != nullptr ? lists->data : dst->data), host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim], 1);
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:

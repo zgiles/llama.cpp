@@ -1,6 +1,6 @@
 // MoE cache internal ops and compute buffer borrowing, against a reference on the host
-// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
-// (see ggml-cuda/internal-ops.cu)
+// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_moe_split, ggml_internal_host_call and
+// ggml_internal_host_add (see ggml-cuda/internal-ops.cu)
 
 #include "common.h"
 #include "ggml.h"
@@ -458,6 +458,182 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
     }
 
     return ok ? TEST_OK : TEST_FAIL;
+}
+
+// ggml_internal_moe_split and the ggml_internal_cache_fill after it: which experts the device computes, against a reference, and that each of
+// them is in its slot, whether it comes from the host memory or from the bank of an expert cache
+// n_slots: of the cache, 0: no cache, cost: of a copy from the host in pairs, check: 2 chooses the experts as without the cache
+static test_result test_split(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_used, int n_tokens, int n_top, float cost, int n_slots, int check_mode) {
+    ggml_context_ptr ctx_ptr = make_context(16);
+    ggml_context *   ctx     = ctx_ptr.get();
+
+    const int n_layer = 3;
+    const int il      = 1;
+    const int n_ids   = n_used*n_tokens;
+    const int cost16  = (int) std::lround(16.0f*cost);
+    const int n_dst   = 3*n_top + 2*n_ids;
+
+    ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    ggml_tensor * map     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
+    ggml_tensor * bank    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 12, 5, n_slots + 1);
+    ggml_tensor * staging = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 12, 5, n_top);
+
+    ggml_tensor * split_args[] = { ids, map };
+    ggml_tensor * split = ggml_custom_4d(ctx, GGML_TYPE_I32, n_top, (n_dst + n_top - 1)/n_top, 1, 1, split_args, n_slots > 0 ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_moe_split"));
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 0] = n_expert;
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_top;
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 2] = cost16;
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 3] = il;
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 4] = check_mode;
+
+    ggml_tensor * fill_args[] = { staging, bank };
+    ggml_tensor * filled = ggml_custom_inplace(ctx, split, fill_args, n_slots > 0 ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+    set_host(filled, nullptr);
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = n_slots > 0;
+
+    // the read takes the rows from the result, so it follows the copies
+    ggml_tensor * out = ggml_get_rows(ctx, ggml_reshape_2d(ctx, staging, 12*5, n_top), ggml_view_1d(ctx, filled, n_top, 0));
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const size_t row_size = staging->nb[2];
+    const std::vector<uint8_t> experts   = random_rows(GGML_TYPE_F32, 12, 5*n_expert, 1);
+    std::vector<uint8_t>       bank_data = random_rows(GGML_TYPE_F32, 12, 5*(n_slots + 1), 2);
+
+    host_memory host;
+    uint8_t * host_data = host.alloc(dev, experts.size());
+    memcpy(host_data, experts.data(), experts.size());
+    set_host(filled, host_data);
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    // a few experts get most of the tokens, some tokens select none
+    std::default_random_engine rng(n_expert + n_slots + n_top);
+    std::vector<int32_t> sel(n_ids);
+    std::vector<int>     cnt(n_expert, 0);
+    for (int t = 0; t < n_tokens; t++) {
+        for (int k = 0; k < n_used; k++) {
+            int32_t e;
+            do {
+                const float u = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+                e = std::min(n_expert - 1, (int) (u*u*u*n_expert))*7 % n_expert;
+            } while (std::find(&sel[t*n_used], &sel[t*n_used] + k, e) != &sel[t*n_used] + k);
+            sel[t*n_used + k] = e;
+        }
+        if (t % 11 == 5) {
+            std::fill_n(&sel[t*n_used], n_used, -1);
+        }
+        for (int k = 0; k < n_used; k++) {
+            if (sel[t*n_used + k] >= 0) {
+                cnt[sel[t*n_used + k]]++;
+            }
+        }
+    }
+
+    // the slots hold experts of all the layers
+    std::vector<int32_t> slots(n_expert*n_layer, -1);
+    std::vector<int32_t> keys(n_expert*n_layer);
+    for (size_t i = 0; i < keys.size(); i++) {
+        keys[i] = i;
+    }
+    std::shuffle(keys.begin(), keys.end(), rng);
+    for (int s = 0; s < n_slots; s++) {
+        slots[keys[s]] = s;
+        if (keys[s]/n_expert == il) {
+            memcpy(bank_data.data() + s*row_size, experts.data() + keys[s] % n_expert*row_size, row_size);
+        }
+    }
+
+    // reference: all the splits of n copies and the cached experts that fit next to them
+    std::vector<int> order[2];
+    int64_t total = 0;
+    for (int e = 0; e < n_expert; e++) {
+        total += cnt[e];
+        if (cnt[e] > 0) {
+            order[check_mode < 2 && cost16 > 0 && slots[il*n_expert + e] >= 0].push_back(e);
+        }
+    }
+    for (auto & o : order) {
+        std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+    }
+    int     best[2] = { 0, 0 };
+    int64_t best_t  = INT64_MAX;
+    for (int n = cost16 == 0 ? n_top : 0; n <= n_top; n++) {
+        const int n_c = std::min<int>(order[1].size(), n_top - n);
+        int64_t rest = total;
+        for (int i = 0; i < std::min<int>(n, order[0].size()); i++) {
+            rest -= cnt[order[0][i]];
+        }
+        for (int i = 0; i < n_c; i++) {
+            rest -= cnt[order[1][i]];
+        }
+        const int64_t t = std::max((int64_t) n*cost16, 16*rest);
+        if (t < best_t) {
+            best_t  = t;
+            best[0] = n;
+            best[1] = n_c;
+        }
+    }
+
+    std::vector<int32_t> ref(n_dst, -1);
+    std::vector<int>     slot_of(n_expert, -1);
+    for (int k = 0; k < n_top; k++) {
+        ref[k] = k;
+    }
+    for (int c = 0; c < 2; c++) {
+        for (int i = 0; i < std::min<int>(best[c], order[c].size()); i++) {
+            const int e = order[c][i];
+            const int k = (c == 1 ? best[0] : 0) + i;
+            const int s = slots[il*n_expert + e];
+            slot_of[e] = k;
+            ref[(s >= 0 ? 2 : 1)*n_top + k] = s >= 0 ? s : e;
+        }
+    }
+    for (int i = 0; i < n_ids; i++) {
+        const int e = sel[i];
+        ref[3*n_top + i]         = e >= 0 ? slot_of[e] : -1;
+        ref[3*n_top + n_ids + i] = e >= 0 && slot_of[e] < 0 ? e : -1;
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+    set_tensor(ids,  sel);
+    set_tensor(map,  slots);
+    set_tensor(bank, bank_data);
+
+    for (int run = 0; run < 3; run++) {
+        ggml_backend_buffer_clear(buf.get(), 0);
+        set_tensor(ids,  sel);
+        set_tensor(map,  slots);
+        set_tensor(bank, bank_data);
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        std::vector<int32_t> res(n_dst);
+        ggml_backend_tensor_get(split, res.data(), 0, n_dst*sizeof(int32_t));
+        for (int i = 0; i < n_dst; i++) {
+            if (res[i] != ref[i]) {
+                err = "run " + std::to_string(run) + ": element " + std::to_string(i) + " of the split: " + std::to_string(res[i]) + ", expected " + std::to_string(ref[i]);
+                return TEST_FAIL;
+            }
+        }
+        std::vector<uint8_t> rows(row_size*n_top);
+        std::vector<uint8_t> read(row_size*n_top);
+        ggml_backend_tensor_get(staging, rows.data(), 0, rows.size());
+        ggml_backend_tensor_get(out,     read.data(), 0, read.size());
+        for (int e = 0; e < n_expert; e++) {
+            if (slot_of[e] >= 0 && (memcmp(rows.data() + slot_of[e]*row_size, experts.data() + e*row_size, row_size) != 0 ||
+                    memcmp(read.data() + slot_of[e]*row_size, experts.data() + e*row_size, row_size) != 0)) {
+                err = "run " + std::to_string(run) + ": slot " + std::to_string(slot_of[e]) + " does not hold expert " + std::to_string(e);
+                return TEST_FAIL;
+            }
+        }
+    }
+    return TEST_OK;
 }
 
 // the ops as a model uses them, for several rounds on the same caches:
@@ -1211,6 +1387,14 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
+static test_case split_case(int n_expert, int n_used, int n_tokens, int n_top, float cost, int n_slots, int check_mode = 1) {
+    const std::string name = "split: n_expert=" + std::to_string(n_expert) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
+        ", n_top=" + std::to_string(n_top) + ", cost=" + std::to_string(cost) + ", n_slots=" + std::to_string(n_slots) + ", check=" + std::to_string(check_mode);
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_split(backend, dev, err, n_expert, n_used, n_tokens, n_top, cost, n_slots, check_mode);
+    } };
+}
+
 static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
@@ -1282,6 +1466,18 @@ int main(void) {
         cache_case(300, 1, 16, 8, 2, 1, 1, 0.9f,  2), // fewer slots for the host than experts per token
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
+
+        split_case(16,  4,  40,   6,   8.0f,   0),
+        split_case(16,  4,  40,   6,   8.0f,   20),
+        split_case(16,  4,  40,   16,  2.5f,   48),   // every expert is cached
+        split_case(64,  8,  300,  24,  0.0f,   60),   // always the limit
+        split_case(384, 6,  900,  64,  150.0f, 150),
+        split_case(512, 8,  2048, 96,  150.0f, 0),
+        split_case(512, 8,  2048, 96,  150.0f, 700),
+        split_case(512, 8,  2048, 96,  150.0f, 700, 2), // the experts of the case without a cache
+        split_case(512, 8,  2048, 256, 120.0f, 700),
+        split_case(512, 8,  70,   192, 120.0f, 700),
+        split_case(512, 8,  2048, 32,  1e6f,   1400), // only cached experts
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),
