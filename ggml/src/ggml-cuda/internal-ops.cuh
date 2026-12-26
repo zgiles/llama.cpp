@@ -19,6 +19,13 @@ struct ggml_cuda_internal_async {
     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
 
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
+    // copies whose rows no node of this graph reads (see ggml_internal_cache_fill), they join at the end of a capture and of the graph
+    struct deferred_fill {
+        const ggml_tensor * rows;
+        int                 stream;
+    };
+    std::vector<deferred_fill> deferred;
+    int                        n_deferred = 0; // for the choice of the stream
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
     std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the last stream
 
@@ -49,7 +56,8 @@ struct ggml_cuda_internal_async {
     ~ggml_cuda_internal_async();
 };
 
-// true while such an op did not join, a CUDA graph capture cannot end before
+// true while such an op did not join, a CUDA graph capture cannot end before; deferred copies do not count: ggml_cuda_internal_async_join
+// with NULL joins them before the capture ends
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx);
 
 // before a node is computed: its stream waits for the side ops that the node depends on, for all of them if node is NULL
