@@ -126,12 +126,16 @@ struct common_sampler {
     std::mt19937 rng;
 
     void reset() {
+        lazy_ctx = nullptr;
+
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        lazy_ctx = nullptr;
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -165,11 +169,43 @@ struct common_sampler {
         cur_p = { cur.data(), cur.size(), -1, false };
     }
 
+    // the candidates of a token that the backend picked, see lazy_ctx
+    void fill_lazy() {
+        if (!lazy_ctx) {
+            return;
+        }
+
+        const llama_token id = lazy_id;
+
+        set_logits(lazy_ctx, lazy_idx);
+
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            if (cur_p.data[i].id == id) {
+                cur_p.selected = i;
+                break;
+            }
+        }
+    }
+
+    // a copy of src gets no candidates if src's were never filled: the context may have decoded since, and its outputs are other tokens now
+    void copy_lazy(const common_sampler & src) {
+        lazy_ctx = nullptr;
+        if (src.lazy_ctx) {
+            cur_p = { nullptr, 0, -1, true };
+        }
+    }
+
     common_time_meas tm() {
         return common_time_meas(t_total_us, params.no_perf);
     }
 
     mutable int64_t t_total_us = 0;
+
+    // when the backend picks the token, cur_p is filled only if someone asks for it (common_sampler_get_candidates):
+    // it can be as long as the vocabulary. valid until the next decode of lazy_ctx
+    struct llama_context * lazy_ctx = nullptr;
+    int                    lazy_idx = 0;
+    llama_token            lazy_id  = LLAMA_TOKEN_NULL;
 };
 
 std::string common_params_sampling::print() const {
@@ -524,7 +560,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * res = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -534,6 +570,10 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+
+    res->copy_lazy(*gsmpl);
+
+    return res;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -555,6 +595,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->copy_lazy(*src);
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -624,8 +665,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
-
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
@@ -637,16 +676,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
-                }
-            }
+            gsmpl->lazy_ctx = ctx;
+            gsmpl->lazy_idx = idx;
+            gsmpl->lazy_id  = id;
 
             return id;
         }
     }
+
+    gsmpl->set_logits(ctx, idx);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
@@ -872,6 +910,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
     const auto tm = gsmpl->tm();
+
+    gsmpl->fill_lazy();
 
     auto * res = &gsmpl->cur_p;
 
