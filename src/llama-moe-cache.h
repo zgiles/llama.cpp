@@ -67,6 +67,9 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
+    // GGML_MOE_OVERLAP=0: the device waits for the experts of the host before it computes what does not depend on them (A/B, the results are the same)
+    static bool overlap_enabled();
+
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 

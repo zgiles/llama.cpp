@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include "llama-moe-cache.h"
 
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
@@ -1196,6 +1197,23 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
 
+        // the shared expert, next to the routed experts if the host computes them
+        ggml_tensor * ffn_shexp = nullptr;
+        auto build_shexp = [&]() {
+            ffn_shexp = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+        };
+        if (moe_cache != nullptr && llama_moe_cache::overlap_enabled()) {
+            moe_overlap = [&]() {
+                build_shexp();
+                ggml_build_forward_expand(gf, ffn_shexp);
+            };
+        }
+
         // the reference normalizes only when it routes to more than one expert
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
@@ -1210,12 +1228,10 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 il, logits);
         cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        moe_overlap = nullptr;
+        if (ffn_shexp == nullptr) {
+            build_shexp();
+        }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

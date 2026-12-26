@@ -3180,7 +3180,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: %s: the MoE cache does not use the compute buffer: no layer to move (%d slots for %d layers)\n", __func__, name, gs.n_slots, n_layers);
             return;
         }
-        const int32_t n_fit  = (int32_t) std::clamp<int64_t>((int64_t) (size/slot_bytes) - n_zero - 1, 0, (int64_t) n_layers*n_expert);
+        // debug, GGML_MOE_CACHE_BORROW_SLOTS=N: at most N slots, to compare the results of graphs whose compute buffers differ
+        static const int max_slots = moe_cpu::moe_cpu_server::env_int("GGML_MOE_CACHE_BORROW_SLOTS", INT32_MAX);
+        const int32_t n_fit  = (int32_t) std::clamp<int64_t>((int64_t) (size/slot_bytes) - n_zero - 1, 0, std::min<int64_t>(max_slots, (int64_t) n_layers*n_expert));
         const int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/(gs.n_slots + n_fit)));
         // with fewer slots, the small ubatches that the source serves would run the moved layers from the host experts
         const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_tokens*n_expert_used, n_expert, gs.n_slots }));
@@ -3740,6 +3742,20 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
 }
 
+bool llama_moe_cache::overlap_enabled() {
+    static const bool enabled = moe_cpu::moe_cpu_server::env_int("GGML_MOE_OVERLAP", 1) != 0;
+    return enabled;
+}
+
+// the host call of a layer is in the graph, the node that waits for it is not: see llm_graph_context::moe_overlap
+static void build_overlap(const llm_graph_context & g) {
+    if (g.moe_overlap) {
+        const auto build = std::move(g.moe_overlap);
+        g.moe_overlap = nullptr;
+        build();
+    }
+}
+
 ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
         ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights,
         llama_moe_cache_build_experts_t build, void * user_data) const {
@@ -3792,6 +3808,7 @@ ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, 
         ggml_backend_sched_set_tensor_backend(g.sched, filled, be);
     }
     ggml_build_forward_expand(g.gf, filled);
+    build_overlap(g);
     ggml_tensor * dev_ids = ggml_view_2d(ctx, filled, n_used, n_tok, n_used*sizeof(int32_t), 2*N*sizeof(int32_t));
 
     P.split_il = il;
@@ -3834,6 +3851,7 @@ ggml_tensor * llama_moe_cache::build_experts_sum(const llm_graph_context & g, co
     ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(il));
     g.cb(ticket, "ffn_moe_host_call", il);
     ggml_build_forward_expand(g.gf, ticket);
+    build_overlap(g);
     ggml_tensor * zero1 = ggml_fill(g.ctx0, ggml_new_tensor_1d(g.ctx0, GGML_TYPE_F32, 1), 0.0f);
     ggml_backend_sched_set_tensor_backend(g.sched, zero1, pimpl->backend(il));
     ggml_tensor * zeros = ggml_repeat(g.ctx0, zero1, ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_out, n_tok));
@@ -3859,6 +3877,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(il));
         g.cb(ticket, "ffn_moe_host_call", il);
         ggml_build_forward_expand(g.gf, ticket);
+        build_overlap(g);
         // zeros from one filled element: a full-size leaf would stay allocated for the whole graph (ggml-alloc allocates
         // the leafs first), 36 x 252 MB at 4096 tokens on NemoChonk Flash, which took the VRAM that vision needs
         ggml_tensor * zero1 = ggml_fill(g.ctx0, ggml_new_tensor_1d(g.ctx0, GGML_TYPE_F32, 1), 0.0f);
@@ -3890,6 +3909,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
             ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(lookup.il));
             g.cb(ticket, "ffn_moe_host_call", lookup.il);
             ggml_build_forward_expand(g.gf, ticket);
+            build_overlap(g);
         }
     }
 

@@ -1182,6 +1182,10 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // set by a model before build_moe_ffn: adds nodes that do not depend on the routed experts. If the host computes experts of the layer, it is
+    // called once between the start of the host call and the node that waits for it, so that the device computes them meanwhile
+    mutable std::function<void()> moe_overlap;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
