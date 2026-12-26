@@ -2098,6 +2098,10 @@ struct llama_moe_cache::impl {
     int32_t split_top  = 0;
     int64_t split_min  = 256;
     int32_t split_cost = 0; // copying one expert, in host pairs x16 (GGML_MOE_GPU_TOP_COST)
+    // GGML_MOE_GPU_TOP_CACHED=1: the experts in the cache cost nothing, they are copied to the staging slots within the device's memory
+    // 2: the same experts as without it, only copied from the cache if they are in it: the output must not change (to check)
+    // 3: as 2, but from the slot after it: the output must change
+    int32_t split_cached = 0;
     int32_t split_dev = -1;
     ggml_context_ptr        split_ctx;
     ggml_backend_buffer_ptr split_buf;
@@ -2107,6 +2111,7 @@ struct llama_moe_cache::impl {
     void init_split() {
         split_top = std::max(0, moe_cpu::moe_cpu_server::env_int("GGML_MOE_GPU_TOP", 0));
         split_min = std::max(1, moe_cpu::moe_cpu_server::env_int("GGML_MOE_GPU_TOP_MIN", 256));
+        split_cached = moe_cpu::moe_cpu_server::env_int("GGML_MOE_GPU_TOP_CACHED", 0);
         // ~150: MXFP4 (0.53 bytes per weight) x the pool's ~3.5 TMAC/s / ~12.5 GB/s over PCIe 3.0 x16; 0 = always GGML_MOE_GPU_TOP
         const char * c = getenv("GGML_MOE_GPU_TOP_COST");
         split_cost = (int32_t) std::lround(16.0*(c && *c ? std::max(0.0, atof(c)) : 150.0));
@@ -2478,9 +2483,13 @@ struct llama_moe_cache::impl {
     // the device copies the experts that build_assign found missing from the host memory of w to the cached experts of w
     // the result is assign, in place: a matmul that takes its slots from the result follows the copy
     // lists: the copy is deferred: no node of the graph reads the copied experts, and none waits for the copy (it ends before the graph does)
-    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign, ggml_tensor * lists = nullptr) const {
-        ggml_tensor * args[] = { cached, lists };
-        ggml_tensor * res = ggml_custom_inplace(ctx, assign, args, lists != nullptr ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+    // bank: the experts of the third row of assign are copied from there (a split part, see build_experts_split)
+    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign, ggml_tensor * lists = nullptr,
+            ggml_tensor * bank = nullptr) const {
+        GGML_ASSERT(lists == nullptr || bank == nullptr);
+        ggml_tensor * args[] = { cached, bank != nullptr ? bank : lists };
+        ggml_tensor * res = ggml_custom_inplace(ctx, assign, args, args[1] != nullptr ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = bank != nullptr;
         const int64_t addr = (intptr_t) w->data;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
@@ -2682,6 +2691,15 @@ struct llama_moe_cache::impl {
         g.dev.dev_newer = true;
     }
 
+    // the device gets the state of the cache for a graph that only reads it: both sides have it after that
+    void upload_map(group & g) {
+        GGML_ASSERT(!g.dev.dev_newer);
+        if (g.dev.host_newer) {
+            upload(g);
+            g.dev.dev_newer = false;
+        }
+    }
+
     // copy the state of the cache of group g from the device to the host, if the device changed it
     void download(group & g) {
         if (!g.dev.dev_newer) {
@@ -2758,6 +2776,9 @@ struct llama_moe_cache::impl {
                 cache->upload(cache->groups[ig]);
             } else {
                 cache->download(cache->groups[ig]);
+                if (map) {
+                    cache->upload_map(cache->groups[ig]);
+                }
             }
         }
 
@@ -2773,6 +2794,7 @@ struct llama_moe_cache::impl {
         impl * cache;
         int32_t ig;
         bool in_graph;
+        bool map   = false; // the graph reads the slots of the experts on the device, but does not change them
         bool spare = false; // host_threads_spare when the graph was built
     };
 
@@ -3599,6 +3621,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
         input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        input->map   = pimpl->split_cached != 0 && pimpl->split_top > 0;
         g.res->add_input(std::move(input));
     }
 
@@ -3781,9 +3804,22 @@ ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, 
     const int64_t n_ids = n_used*n_tok;
     const int64_t N     = P.split_top;
 
+    // the map of the cached experts, if no layer of their group can change them in this graph
+    const int32_t ig  = P.layers[il].ig;
+    ggml_tensor * map = P.split_cached != 0 && ig >= 0 && P.groups[ig].dev.ok && P.groups[ig].n_slots > 0 && !P.is_borrowed(ig) ? P.groups[ig].dev.map : nullptr;
+    for (size_t i = 0; map != nullptr && i < P.groups[ig].layers.size(); ++i) {
+        if (!P.batch_in_graph(g, P.groups[ig].layers[i], true)) {
+            map = nullptr;
+        }
+    }
+    const int32_t key_il = P.layers[il].phys_il >= 0 ? P.layers[il].phys_il : il;
+
     // the split: the copies to the staging slots, then the device's slots, then the host's experts
-    const int64_t n_planes = 2 + (2*n_ids + N - 1)/N;
-    ggml_tensor * split = ggml_custom_4d(ctx, GGML_TYPE_I32, N, n_planes, 1, 1, &sel, 1, nullptr, 1, const_cast<char *>("ggml_internal_moe_split"));
+    const int64_t n_planes = 3 + (2*n_ids + N - 1)/N;
+    ggml_tensor * split_args[] = { sel, map };
+    ggml_tensor * split = ggml_custom_4d(ctx, GGML_TYPE_I32, N, n_planes, 1, 1, split_args, map != nullptr ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_moe_split"));
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 3] = key_il;
+    split->op_params[GGML_INTERNAL_OP_PARAMS + 4] = P.split_cached;
     split->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) P.hp.srv->layers[il].down->ne[2];
     split->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) N;
     split->op_params[GGML_INTERNAL_OP_PARAMS + 2] = P.split_cost;
@@ -3794,7 +3830,7 @@ ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, 
     g.cb(split, "ffn_moe_split", il);
 
     // the host first, so that the pool computes its experts while the device copies and computes the others
-    ggml_tensor * host_ids = ggml_view_2d(ctx, split, n_used, n_tok, n_used*sizeof(int32_t), (2*N + n_ids)*sizeof(int32_t));
+    ggml_tensor * host_ids = ggml_view_2d(ctx, split, n_used, n_tok, n_used*sizeof(int32_t), (3*N + n_ids)*sizeof(int32_t));
     const auto * part = P.hp.base != nullptr ? P.get_split_part(il, n_used, input->ne[0], n_out, n_tok) : nullptr;
     ggml_tensor * ticket = P.build_host_call(ctx, host_ids, w, input, part);
     ggml_backend_sched_set_tensor_backend(g.sched, ticket, be);
@@ -3804,12 +3840,12 @@ ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, 
     // the copies, each passes the split on: the matmuls take their slots from the last one
     ggml_tensor * filled = split;
     for (ggml_tensor * we : P.layers[il].experts) {
-        filled = P.build_fill(ctx, we, P.get_staging(we, il), filled);
+        filled = P.build_fill(ctx, we, P.get_staging(we, il), filled, nullptr, map != nullptr ? P.find_binding(we, il)->cached : nullptr);
         ggml_backend_sched_set_tensor_backend(g.sched, filled, be);
     }
     ggml_build_forward_expand(g.gf, filled);
     build_overlap(g);
-    ggml_tensor * dev_ids = ggml_view_2d(ctx, filled, n_used, n_tok, n_used*sizeof(int32_t), 2*N*sizeof(int32_t));
+    ggml_tensor * dev_ids = ggml_view_2d(ctx, filled, n_used, n_tok, n_used*sizeof(int32_t), 3*N*sizeof(int32_t));
 
     P.split_il = il;
     ggml_tensor * experts = build(cur, selected_experts, dev_ids, true, user_data); // zero rows for the host's experts
