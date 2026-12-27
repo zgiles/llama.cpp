@@ -1420,6 +1420,7 @@ struct llama_moe_cache::impl {
         // (see moe_cpu::moe_cpu_server); each layer is checked against the graph on its first call
         std::unique_ptr<moe_cpu::moe_cpu_server> srv;
         std::vector<int8_t> srv_ok; // per layer: 0 not checked yet, 1 served by the pool, -1 by the graph
+        bool expect_ok = false;     // the graphs count the layers not checked yet as served (see expect_pool)
 
         // async host calls: a thread of the device backend calls serve(), and the device waits for it, so the thread that queues the
         // graph never waits for the CPU share (LLAMA_MOE_CACHE_HOST_ASYNC, default on with the pool)
@@ -2424,7 +2425,7 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = g.ubatch.n_tokens;
         return hp.ok && hp.srv && hp.batch_max > 0 && cpu_part && g.cparams.cb_eval == nullptr &&
             n_tokens > max_in_graph && n_tokens <= hp.batch_max &&
-            il >= 0 && il < (int32_t) hp.srv_ok.size() && hp.srv_ok[il] == 1 && hp.srv->batch_ok(il) &&
+            il >= 0 && il < (int32_t) hp.srv_ok.size() && (hp.srv_ok[il] == 1 || (hp.expect_ok && hp.srv_ok[il] == 0)) && hp.srv->batch_ok(il) &&
             il < (int32_t) layers.size() && layers[il].ig >= 0 && groups[layers[il].ig].dev.ok;
     }
 
@@ -3878,6 +3879,7 @@ struct llama_moe_cache::impl {
     // the pool's first-call check (see serve) for each layer not checked yet, with the part of one token that the
     // reserved graph built: some experts of the layer and a random input. The device is idle here
     void check_pool() {
+        hp.expect_ok = false;
         if (!hp.srv || hp.base == nullptr) {
             return;
         }
@@ -4397,6 +4399,10 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
     }
+}
+
+void llama_moe_cache::expect_pool() {
+    pimpl->hp.expect_ok = true;
 }
 
 void llama_moe_cache::check_pool() {

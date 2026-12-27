@@ -132,6 +132,10 @@ public:
     // LLAMA_MOE_CACHE_WARMUP=0 disables it
     void warmup();
 
+    // until check_pool, the graphs of large ubatches count on the CPU pool for the layers not checked yet: the first reserve then does
+    // not take the memory of a copy of all the experts of a layer and of their results, which only a layer that the pool cannot serve needs
+    void expect_pool();
+
     // check every layer that the CPU pool serves against the graph now, on synthetic input (see impl::check_pool),
     // instead of on its first decode call: the batched path takes only checked layers. After a graph of one token was built
     void check_pool();
