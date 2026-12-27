@@ -1085,6 +1085,10 @@ void llama_context::sched_reserve() {
     // only the main decoder uses the borrowed layers
     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
+    const bool check_pool = sched_created && !sched_child && moe_cache && !model.no_alloc() && !cparams.training;
+    if (check_pool) {
+        moe_cache->expect_pool();
+    }
     if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
@@ -1163,8 +1167,9 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
-    // the tg graph built the CPU parts of one token: check the CPU pool's layers before the first ubatch
-    if (sched_created && !sched_child && moe_cache && !model.no_alloc() && !cparams.training) {
+    // the tg graph built the CPU parts of one token: check the CPU pool's layers before the first ubatch. The reserve below takes
+    // the memory for the layers that fail
+    if (check_pool) {
         moe_cache->check_pool();
     }
 
