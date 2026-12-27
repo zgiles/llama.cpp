@@ -1355,6 +1355,7 @@ struct llama_moe_cache::impl {
     bool warmup_done = false; // set once, so re-reserves do not refill the cache
 
     uint32_t borrow_n_tokens = 0; // the graphs of ubatches up to this size keep the banks
+    uint32_t borrow_n_direct = 0; // up to this size no device copies all the experts of a layer (without the pool the limit of borrow_n_tokens)
     // the banks of the graph being built: build_borrow sets it at the start of each graph, read it only until that graph is reset
     const borrow_input * borrow_build = nullptr;
     bool borrow_warned = false; // the banks moved between small ubatches
@@ -1387,6 +1388,7 @@ struct llama_moe_cache::impl {
         while (borrow_n_tokens > 0 && offloads(borrow_n_tokens)) {
             borrow_n_tokens--;
         }
+        borrow_n_direct = borrow_n_tokens;
 
         // Deduplicate physical expert weight tensors across looped virtual layers (e.g. inkling2_loop)
         struct physical_owner {
@@ -2088,6 +2090,18 @@ struct llama_moe_cache::impl {
             getenv("GGML_MOE_CPU_CPUS") ? " pinned to " : "", getenv("GGML_MOE_CPU_CPUS") ? getenv("GGML_MOE_CPU_CPUS") : "",
             hp.srv->mirror.empty() ? "" : ", NUMA-mirrored experts", n_ok);
         init_split();
+
+        // the pool computes all the experts of the ubatches that are too large for the lookup within the graph, so the banks in the compute buffer
+        // need slots only for the smaller ones
+        if (hp.batch_max > 0 && n_ok > 0) {
+            borrow_n_direct = std::min<uint32_t>(borrow_n_direct, (uint32_t) max_in_graph);
+        }
+        // GGML_MOE_CACHE_BORROW_TOKENS=N: the banks in the compute buffer survive the ubatches of up to N tokens that the pool serves, so a short
+        // prompt does not empty them. The compute memory of N tokens comes off the banks
+        const int keep = moe_cpu::moe_cpu_server::env_int("GGML_MOE_CACHE_BORROW_TOKENS", 0);
+        if (keep > (int) borrow_n_tokens && borrow_n_tokens > 0 && hp.batch_max > 0) {
+            borrow_n_tokens = (uint32_t) std::min<int64_t>(keep, hp.batch_max);
+        }
     }
 
     // GGML_MOE_GPU_TOP=N: each layer of a batched ubatch (GGML_MOE_CPU_BATCH) of at least GGML_MOE_GPU_TOP_MIN tokens (default 256)
@@ -3208,7 +3222,7 @@ struct llama_moe_cache::impl {
         const int32_t n_fit  = (int32_t) std::clamp<int64_t>((int64_t) (size/slot_bytes) - n_zero - 1, 0, std::min<int64_t>(max_slots, (int64_t) n_layers*n_expert));
         const int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/(gs.n_slots + n_fit)));
         // with fewer slots, the small ubatches that the source serves would run the moved layers from the host experts
-        const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_tokens*n_expert_used, n_expert, gs.n_slots }));
+        const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_direct*n_expert_used, n_expert, gs.n_slots }));
         if (n_fit < n_min || n_move < 1) {
             // n_move >= 1 needs n_fit >= n_slots/(2*n_layers - 1)
             const int64_t n_need = std::max<int64_t>(n_min, ((int64_t) gs.n_slots + 2*n_layers - 2)/(2*n_layers - 1));
@@ -3623,7 +3637,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
         input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
-        input->map   = pimpl->split_cached != 0 && pimpl->split_top > 0;
+        input->map   = pimpl->split_cached != 0 && pimpl->split_top > 0 && !pimpl->is_borrowed(ig);
         g.res->add_input(std::move(input));
     }
 
