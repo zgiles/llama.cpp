@@ -550,7 +550,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const float *   q_d = (const float *)   q->data;
     const char  *   k_d = (const char  *)   k->data;
     const float *   w_d = (const float *)   w->data;
-    const half  *   m_d = (const half  *)   m->data;
+    const half  *   m_d = (const half  *) ((const char *) m->data + ggml_get_op_params_i32(dst, 0)*nbm1); // the first token's row
     float       * dst_d = (      float *) dst->data;
 
     const int device = ggml_cuda_get_device();

@@ -399,10 +399,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
 
     auto * mask = attn->self_attn_mask.raw;
-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-    cb(scores, "indexer_score", il);
-    auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+    if (mask->type != GGML_TYPE_F16) {
+        mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+    }
+
+    // a token's scores take a float per cell of the cache (2 GiB for 4096 tokens at 128K context) and only the top k positions are kept:
+    // the tokens in slices, so that the scores of a slice reuse the memory of the slice before
+    const int64_t slice = streams == 1 ? 1024 : tokens;
+    ggml_tensor * indices = nullptr;
+    for (int64_t t0 = 0; t0 < tokens; t0 += slice) {
+        const int64_t nt = std::min(slice, tokens - t0);
+        auto * qs = nt == tokens ? q :
+            ggml_view_4d(ctx0, q, dim, heads, nt, streams, q->nb[1], q->nb[2], q->nb[3], t0*q->nb[2]);
+        auto * ws = nt == tokens ? weights :
+            ggml_view_4d(ctx0, weights, heads, nt, 1, streams, weights->nb[1], weights->nb[2], weights->nb[3], t0*weights->nb[1]);
+        auto * scores = ggml_lightning_indexer_slice(ctx0, qs, keys, ws, mask, t0);
+        cb(scores, "indexer_score", il);
+        auto * top = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+        indices = indices == nullptr ? top : ggml_concat(ctx0, indices, top, 1);
+        ggml_build_forward_expand(gf, indices);
+    }
     cb(indices, "indexer_top_k", il);
     return indices;
 }

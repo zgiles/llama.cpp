@@ -6702,12 +6702,13 @@ struct ggml_tensor * ggml_gated_delta_net(
 
 // ggml_lightning_indexer
 
-struct ggml_tensor * ggml_lightning_indexer(
+struct ggml_tensor * ggml_lightning_indexer_slice(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * weights,
-        struct ggml_tensor  * mask) {
+        struct ggml_tensor  * mask,
+        int64_t               mask_row0) {
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
@@ -6716,7 +6717,7 @@ struct ggml_tensor * ggml_lightning_indexer(
     GGML_ASSERT(   mask->ne[0] == k->ne[2]);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
-    GGML_ASSERT(   mask->ne[1] == q->ne[2]);
+    GGML_ASSERT(mask_row0 >= 0 && mask_row0 + q->ne[2] <= mask->ne[1]);
     GGML_ASSERT(      q->ne[2] == weights->ne[1]);
     GGML_ASSERT(weights->ne[2] == 1);
     GGML_ASSERT(   mask->ne[2] == 1);
@@ -6733,7 +6734,20 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[2] = weights;
     result->src[3] = mask;
 
+    ggml_set_op_params_i32(result, 0, (int32_t) mask_row0);
+
     return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask) {
+    GGML_ASSERT(mask->ne[1] == q->ne[2]);
+
+    return ggml_lightning_indexer_slice(ctx, q, k, weights, mask, 0);
 }
 
 // ggml_dsv4_hc_comb
