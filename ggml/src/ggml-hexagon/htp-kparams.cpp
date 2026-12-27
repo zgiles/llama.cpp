@@ -6782,6 +6782,9 @@ bool htp_kparams_solve(
         case HTP_OP_DSV4_HC_COMB:
             return commit(htp_kparams_solve_dsv4_hc_comb_impl(sess, src0, src1, src2, dst, tmp.kparams<htp_dsv4_hc_comb_kernel_params>()));
         case HTP_OP_LIGHTNING_INDEXER:
+            if (src3->ne[1] != src0->ne[2]) {
+                break; // no ggml_lightning_indexer_slice
+            }
             return commit(htp_kparams_solve_lightning_indexer_impl(sess, src0, src1, src2, src3, dst, tmp.kparams<htp_lid_kernel_params>()));
         case HTP_OP_GET_ROWS:
             return commit(htp_kparams_solve_repeat_get_rows(sess, src0, src1, dst, tmp.kparams<htp_get_rows_kernel_params>()));

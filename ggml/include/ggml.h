@@ -2550,6 +2550,16 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // the same for a slice of the tokens: mask is the whole mask, and token i of q and weights uses its row mask_row0 + i
+    // (a view of the mask would do too, but a view of a graph input stays with the input's backend and is copied for every use)
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_slice(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            int64_t               mask_row0);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

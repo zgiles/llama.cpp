@@ -1974,7 +1974,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_LIGHTNING_INDEXER:
-            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
+            if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK || op->src[3]->ne[1] != op->src[0]->ne[2]) { // no ggml_lightning_indexer_slice
                 return false;
             }
             if (!has_simdgroup_mm ||
