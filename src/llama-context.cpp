@@ -198,6 +198,12 @@ llama_context::llama_context(
         cparams.n_rs_seq = 0;
     }
 
+    // these keep 1 + n_rs_seq copies of a large state, 1 GiB or more at the length of an n-gram draft: such drafts use the checkpoint
+    if (cparams.n_rs_seq > 16 &&
+            (model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_NEMOTRON_H || model.arch == LLM_ARCH_NEMOTRON_H_MOE)) {
+        cparams.n_rs_seq = 0;
+    }
+
     // TODO: consider a dedicated llm_arch_supports_rs_replay helper for the delta-net architecture list
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
