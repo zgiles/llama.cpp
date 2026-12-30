@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 #include "llama-ext.h"
+#include "llama-cpp.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -876,6 +877,10 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    // the copies that built this graph: each keeps the input tensors of its graph, so the graph can be reused after others were built
+    // a sampler that cannot be cloned has no copy and builds the graph itself (its graphs stay on the main scheduler)
+    std::map<llama_seq_id, llama_sampler_ptr> copies;
 };
 
 //

@@ -1589,10 +1589,14 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
             continue;
         }
 
-        auto & sampler = samplers[seq_id];
+        auto * sampler = samplers[seq_id];
+        auto * copy    = copies[seq_id] ? copies[seq_id].get() : sampler;
 
-        if (sampler->iface->backend_set_input) {
-            sampler->iface->backend_set_input(sampler);
+        if (copy->iface->backend_set_input) {
+            // the inputs depend on the state of the sampler (e.g. the last tokens), and setting them can change it (the random numbers drawn)
+            llama_sampler_copy(sampler, copy);
+            copy->iface->backend_set_input(copy);
+            llama_sampler_copy(copy, sampler);
         }
     }
 }
@@ -5151,6 +5155,18 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto & copies = inp_sampling->copies;
+    for (const auto & [seq_id, sampler] : samplers) {
+        if (!llama_sampler_can_clone(sampler)) {
+            if (sampler->iface->backend_reset) {
+                sampler->iface->backend_reset(sampler);
+            }
+            continue;
+        }
+        llama_sampler * copy = llama_sampler_clone(sampler);
+        copy->iface->backend_init(copy, ggml_backend_dev_buffer_type(model.dev_output()), cparams.n_outputs_max_per_seq);
+        copies[seq_id].reset(copy);
+    }
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -5172,17 +5188,12 @@ void llm_graph_context::build_sampling() const {
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
-    for (const auto & entry : samplers) {
-        if (entry.second->iface->backend_reset) {
-            entry.second->iface->backend_reset(entry.second);
-        }
-    }
-
     static const std::vector<uint32_t> no_rows;
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
+        llama_sampler * copy = copies[seq_id] ? copies[seq_id].get() : sampler;
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
@@ -5201,8 +5212,8 @@ void llm_graph_context::build_sampling() const {
                 /*.candidates   =*/ nullptr,
             };
 
-            assert(sampler->iface->backend_apply);
-            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            assert(copy->iface->backend_apply);
+            copy->iface->backend_apply(copy, ctx0, gf, &data);
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
