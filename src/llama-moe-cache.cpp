@@ -1287,7 +1287,7 @@ struct llama_moe_cache::impl {
         ggml_backend_set_n_threads_t                set_n_threads   = nullptr;
 
         std::vector<std::unique_ptr<part>>   parts;   // [n_layer*max_in_graph]
-        std::vector<std::unique_ptr<part>>   bparts;  // [n_layer] batched parts
+        std::vector<std::unique_ptr<part>>   bparts;  // [n_layer*2] batched parts, with and without sum: graphs that stay allocated point to them
         std::unordered_map<int64_t, std::unique_ptr<part>> sparts; // split parts, by layer << 32 | tokens
         // GGML_MOE_CPU_BATCH: ubatches of max_in_graph+1 .. batch_max tokens skip the cache, and the pool computes all their
         // routed experts batched by expert (moe_cpu_server::serve_batch); 0 (default) = off. The host memory holds that many tokens.
@@ -2081,7 +2081,7 @@ struct llama_moe_cache::impl {
             return;
         }
         hp.srv->start(n_threads);
-        hp.bparts.resize(layers.size());
+        hp.bparts.resize(layers.size()*2);
         if (hp.batch_max > 0) {
             LLAMA_LOG_INFO("%s: ubatches of %d to %lld tokens: the CPU pool computes all their routed experts, batched by expert (GGML_MOE_CPU_BATCH)\n",
                 __func__, (int) max_in_graph + 1, (long long) hp.batch_max);
@@ -2221,10 +2221,7 @@ struct llama_moe_cache::impl {
     }
 
     const host_part::part * get_batch_part(int32_t il, int64_t n_used, int64_t n_in, int64_t n_out, bool sum = false) {
-        auto & res = hp.bparts[il];
-        if (res && res->sum != sum) {
-            res.reset();
-        }
+        auto & res = hp.bparts[il*2 + sum];
         if (!res) {
             res = std::make_unique<host_part::part>();
             res->cache  = this;
