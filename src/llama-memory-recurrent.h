@@ -150,12 +150,24 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, uint32_t n_pend) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+
+    // rs_replay: a row of t is n_blk blocks of [n_fix committed | n_rs_seq + 1 pending] columns
+    // returns the bytes of a block that are in use with n_pend pending tokens
+    size_t rs_used(const ggml_tensor * t, uint32_t n_blk, uint32_t n_fix, uint32_t n_pend) const;
+
+    void rs_write_rows(llama_io_write_i & io, ggml_tensor * t, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+            uint32_t n_blk, uint32_t n_fix, uint32_t n_pend) const;
+    bool rs_read_rows (llama_io_read_i  & io, ggml_tensor * t, uint32_t cell_count,
+            uint32_t n_blk, uint32_t n_fix, uint32_t n_pend) const;
+
+    // the backend can only read and write whole rows of tensors that are split across devices
+    bool rs_full_rows = false;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {
