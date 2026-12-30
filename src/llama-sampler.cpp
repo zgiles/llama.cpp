@@ -1421,6 +1421,14 @@ struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     );
 }
 
+bool llama_sampler_can_clone(const llama_sampler * sampler) {
+    if (sampler->iface == &llama_sampler_chain_i) {
+        const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+        return std::all_of(chain->samplers.begin(), chain->samplers.end(), [](const auto & entry) { return llama_sampler_can_clone(entry.ptr); });
+    }
+    return sampler->iface->clone || !sampler->ctx;
+}
+
 void llama_sampler_backend_begin(llama_sampler * sampler) {
     GGML_ASSERT(sampler != nullptr);
 
