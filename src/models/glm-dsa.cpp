@@ -3,6 +3,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
+#include "llama-moe-cache.h"
 
 #include <limits>
 
@@ -574,6 +575,23 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
+            // the shared expert, next to the routed experts if the host computes them
+            ggml_tensor * ffn_shexp = nullptr;
+            auto build_shexp = [&]() {
+                ffn_shexp = build_ffn(cur,
+                    model.layers[il].ffn_up_shexp, NULL,
+                    model.layers[il].ffn_gate_shexp, NULL,
+                    model.layers[il].ffn_down_shexp, NULL,
+                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(ffn_shexp, "ffn_shexp", il);
+            };
+            if (moe_cache != nullptr && llama_moe_cache::overlap_enabled()) {
+                moe_overlap = [&]() {
+                    build_shexp();
+                    ggml_build_forward_expand(gf, ffn_shexp);
+                };
+            }
+
             // MoE branch
             ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
@@ -590,19 +608,13 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 model.layers[il].ffn_gate_up_exps);
             cb(moe_out, "ffn_moe_out", il);
 
-            // FFN shared expert
-            {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
-                        model.layers[il].ffn_up_shexp, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL,
-                        model.layers[il].ffn_down_shexp, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
-
-                cur = ggml_add(ctx0, moe_out, ffn_shexp);
-                cb(cur, "ffn_out", il);
+            moe_overlap = nullptr;
+            if (ffn_shexp == nullptr) {
+                build_shexp();
             }
+
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cb(cur, "ffn_out", il);
         }
         cur = ggml_add(ctx0, cur, ffn_inp);
 
