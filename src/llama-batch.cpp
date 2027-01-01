@@ -1346,7 +1346,8 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
         n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
     const auto * model = llama_get_model(ctx);
-    if (model->hparams.n_layer() > 0) {
+    // the MoE cache leaves no device memory for the embeddings and the larger compute buffer that they need
+    if (model->hparams.n_layer() > 0 && ctx->get_cparams().moe_cache_size == 0) {
         embd_dev = model->dev_layer(0);
     }
     clear();
