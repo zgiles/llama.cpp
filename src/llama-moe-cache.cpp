@@ -2264,13 +2264,18 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the layer that has the experts of layer il: a repeated layer (glm-loop, inkling2_loop) has none of its own
+    int32_t owner(int32_t il) const {
+        return layers[il].phys_il >= 0 ? layers[il].phys_il : il;
+    }
+
     void init_cpu_pool(const llama_model & model) {
         const int n_threads = moe_cpu::moe_cpu_server::threads_from_env();
         hp.srv = std::make_unique<moe_cpu::moe_cpu_server>(layers.size(), (int) max_in_graph);
         hp.srv_ok.assign(layers.size(), -1);
         int n_ok = 0;
         for (size_t il = 0; il < layers.size(); ++il) {
-            const layer & l = layers[il];
+            const layer & l = layers[owner((int32_t) il)]; // a repeated layer gets its own entry, with the same experts
             if (l.ig < 0 || il >= model.layers.size()) {
                 continue;
             }
@@ -2396,7 +2401,7 @@ struct llama_moe_cache::impl {
         if (il < 0 || il >= (int32_t) layers.size()) {
             return nullptr;
         }
-        const auto & ex = layers[il].experts;
+        const auto & ex = layers[owner(il)].experts;
         const size_t ip = std::find(ex.begin(), ex.end(), w) - ex.begin();
         if (ip >= ex.size() || ip >= split_staging.size() || ex.size() != split_staging.size()) {
             return nullptr;
@@ -4149,7 +4154,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
 
-    pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    pimpl->layers[pimpl->owner(il)].n_used = (int32_t) selected_experts->ne[0]; // the copy callback reads it from the layer that has the slot map
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);
@@ -4195,7 +4200,8 @@ ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, 
             ggml_nelements(weights) != ggml_nelements(selected_experts) || il < 0 || il >= (int32_t) P.layers.size()) {
         return nullptr;
     }
-    for (const ggml_tensor * w : P.layers[il].experts) {
+    const auto & layer_experts = P.layers[P.owner(il)].experts;
+    for (const ggml_tensor * w : layer_experts) {
         if (P.get_staging(w, il) == nullptr || g.get_weight_scale(w) != nullptr || g.get_input_scale(w) != nullptr) {
             return nullptr;
         }
@@ -4244,7 +4250,7 @@ ggml_tensor * llama_moe_cache::build_experts_split(const llm_graph_context & g, 
 
     // the copies, each passes the split on: the matmuls take their slots from the last one
     ggml_tensor * filled = split;
-    for (ggml_tensor * we : P.layers[il].experts) {
+    for (ggml_tensor * we : layer_experts) {
         filled = P.build_fill(ctx, we, P.get_staging(we, il), filled, nullptr, map != nullptr ? P.find_binding(we, il)->cached : nullptr);
         ggml_backend_sched_set_tensor_backend(g.sched, filled, be);
     }

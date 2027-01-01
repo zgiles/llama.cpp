@@ -281,6 +281,7 @@ static bool supports_moe_cache(ggml_backend_dev_t dev) {
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_INKLING2_LOOP:
             return true;
         default:
@@ -1143,7 +1144,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
         const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
-        const size_t moe_cache_host_size = 0) {
+        const size_t moe_cache_host_size = 0, const uint32_t moe_cache_ubatch = 2) {
     // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
     llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0);
 
@@ -1159,7 +1160,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         ctx_params.moe_cache_size = moe_cache_size;
         ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
         ctx_params.moe_cache_host_size = moe_cache_host_size;
-        ctx_params.n_ubatch = 2;
+        ctx_params.n_ubatch = moe_cache_ubatch;
     }
 
     llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
@@ -1620,11 +1621,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         size_t                          moe_cache_size;
         float                           moe_cache_cpu_share;
         size_t                          moe_cache_host_size;
+        uint32_t                        moe_cache_ubatch;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
-                float moe_cache_cpu_share = 0.0f, size_t moe_cache_host_size = 0)
+                float moe_cache_cpu_share = 0.0f, size_t moe_cache_host_size = 0, uint32_t moe_cache_ubatch = 2)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size),
-              moe_cache_cpu_share(moe_cache_cpu_share), moe_cache_host_size(moe_cache_host_size) {}
+              moe_cache_cpu_share(moe_cache_cpu_share), moe_cache_host_size(moe_cache_host_size), moe_cache_ubatch(moe_cache_ubatch) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1683,6 +1685,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // once the cache is full, the CPU computes half of the misses from the host experts
                 // the experts of the CPU read zero slots, which take part of the budget: 5 slots are left
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, CPU share", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 2304*1024, 0.5f);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // 128 tokens in ubatches of 56, 56 and 16: too large for the lookup within the graph, the last one still uses the slot maps. With GGML_MOE_CPU_THREADS and GGML_MOE_CPU_BATCH the CPU pool computes all their experts
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, large ubatch", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 24*1024*1024, 0.5f, 0, 56);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // the misses are read into a host tier between the cache and the experts, which also evicts (6 slots of 288 KiB)
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, host tier", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
@@ -1780,7 +1785,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size, dc.moe_cache_ubatch);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1855,7 +1860,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
-                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+                                dc.experts != non_host_experts_overrides) { // its context has no MoE cache, which these experts need
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
@@ -1877,7 +1883,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size, dc.moe_cache_ubatch);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
